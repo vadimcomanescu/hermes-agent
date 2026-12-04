@@ -42,6 +42,7 @@ class RecordingBoundary extends Component<{ children: ReactNode }, { error: Erro
 
 const lookupErrors = [
   ['useClientLookup', lookupError],
+  ['useClientLookup (keyed)', new Error('useClientLookup: Key "assistant-stream-1796421447569-1" not found')],
   ['tapClientLookup', new Error('tapClientLookup: Index 2 out of bounds (length: 2)')],
   ['tapClientResource', new Error('tapClientResource: Index 2 out of bounds (length: 2)')]
 ] as const
@@ -85,16 +86,20 @@ describe('MessageRenderBoundary', () => {
     spy.mockRestore()
   })
 
-  it('re-throws unrelated errors so real bugs still surface', () => {
+  it.each([
+    ['unrelated render error', new Error('genuine render bug')],
+    ['structural useClientLookup error', new Error('useClientLookup: Element has no key')],
+    ['bare Key not found without store prefix', new Error('Key "assistant-stream-1" not found')]
+  ])('re-throws %s so real bugs still surface', (_label, error) => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
 
     expect(() =>
       render(
         <MessageRenderBoundary resetKey="a">
-          <Boom error={new Error('genuine render bug')} />
+          <Boom error={error} />
         </MessageRenderBoundary>
       )
-    ).toThrow('genuine render bug')
+    ).toThrow(error.message)
 
     spy.mockRestore()
   })
