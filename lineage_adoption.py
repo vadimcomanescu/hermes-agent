@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any
 
@@ -57,7 +58,13 @@ def adopt_session_lineage(store, donor, session_id: str, *, retire_donor: bool =
             logger.warning("adoption divergence: donor segment %s has %d messages, "
                            "local copy has %d — donor will NOT be retired", seg_id, donor_count, local_count)
 
-    result = _result_dict(store.maintenance.import_sessions([_import_entry(segment) for segment in segments]))
+    entries = [_import_entry(segment) for segment in segments]
+    import_fn: Any = store.maintenance.import_sessions
+    if "strip_author" in inspect.signature(import_fn).parameters:
+        import_result = import_fn(entries, strip_author=False)
+    else:
+        import_result = import_fn(entries)
+    result = _result_dict(import_result)
     imported = result["imported"]
     skipped = result["skipped"]
     adopted = result["ok"] and (imported + skipped) == len(segments)

@@ -1302,8 +1302,9 @@ class TestTodoSnapshotMergedNotDuplicated:
         assert len(compressed) == 3
         tail = compressed[-1]
         assert tail["role"] == "user"
-        assert "tail" in tail["content"]
-        assert "task A" in tail["content"]
+        assert tail["content"] == "tail"
+        assert "tail" in tail["api_content"]
+        assert "task A" in tail["api_content"]
         assert not any(
             previous.get("role") == current.get("role") == "user"
             for previous, current in itertools.pairwise(compressed)
@@ -1436,11 +1437,12 @@ class TestTodoSnapshotScaffoldingTails:
 
         tail = compressed[-1]
         assert tail["role"] == "user"
-        assert "please fix the login bug" in tail["content"]
-        assert "task A" in tail["content"]
-        assert "old finished task" not in tail["content"]
-        assert tail["content"].count(TODO_INJECTION_HEADER) == 1
-        assert "api_content" not in tail
+        assert tail["content"] == "please fix the login bug"
+        assert "please fix the login bug" in tail["api_content"]
+        assert "task A" in tail["api_content"]
+        assert "old finished task" not in tail["api_content"]
+        assert "stale wire copy" not in tail["api_content"]
+        assert tail["api_content"].count(TODO_INJECTION_HEADER) == 1
         assert not any(
             previous.get("role") == current.get("role") == "user"
             for previous, current in itertools.pairwise(compressed)

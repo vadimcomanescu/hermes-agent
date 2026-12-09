@@ -16,6 +16,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from persistence.conversation.messages import CONTENT_JSON_PREFIX, CONTENT_REFUSED_DISPLAY_KIND
+from session_rules.provenance import is_trusted_human_user_row, merge_user_sidecars_with, row_author
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +175,11 @@ def carry_summary_into_replay_sidecars(msg: dict[str, Any], *, prefix: str = "",
     its replay sidecars, which the converters send instead of ``content``. Unlike
     ``drop_stale_api_content`` (arbitrary rewrites) every native block, Codex commentary item and
     phase the row already carried replays unchanged; only the added text is new."""
-    msg.pop("api_content", None)
+    api_content = msg.get("api_content")
+    if isinstance(api_content, str) and api_content:
+        msg["api_content"] = f"{prefix}{api_content}{suffix}"
+    else:
+        msg.pop("api_content", None)
     for key, spec in _ORDERED_REPLAY_SIDECARS.items():
         if isinstance(msg.get(key), list):
             msg[key] = _carry_into_ordered_sidecar(msg[key], prefix, suffix, spec)
@@ -636,6 +641,8 @@ def _is_synthetic_compression_user_turn(message: Any) -> bool:
         return False
     if _is_context_summary_message(message):
         return True
+    if is_trusted_human_user_row(message):
+        return False
     text = _content_text_for_contains(message.get("content")).strip()
     return text in {
         COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
@@ -1031,6 +1038,7 @@ def is_compression_continuation_marker(message: Any) -> bool:
     model and typed by nobody, so no transcript shows it."""
     return (
         isinstance(message, Mapping) and message.get("role") == "user"
+        and not is_trusted_human_user_row(message)
         and _content_text_for_contains(message.get("content")).strip()
         in (COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT)
     )
@@ -1638,6 +1646,13 @@ def _prune_unanswered_tool_calls(messages: list[dict]) -> tuple[list[dict], int]
     return pruned, repairs
 
 
+def merge_user_sidecars(
+    prev: dict[str, Any], msg: Mapping[str, Any], *, merged_content: Optional[str] = None,
+) -> bool:
+    """Merge ``api_content`` sidecars and reconcile ``display_metadata.author`` when *msg* folds into *prev*."""
+    return merge_user_sidecars_with(prev, msg, drop_stale=drop_stale_api_content, merged_content=merged_content)
+
+
 def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
     """Pass 3: merge consecutive plain-text user messages (no user input lost)."""
     def _plain_text(content: Any) -> bool:
@@ -1661,25 +1676,25 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             # row keeps observed=True, so replay would fold the addressed text into the group context.
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))
             and bool(prev.get("observed")) == bool(msg.get("observed"))
+            # Never weld rows with differing server-stamped authors (e.g. human vs bot or unauthored machinery).
+            and row_author(prev) == row_author(msg)
         ):
             prev_content, new_content = prev.get("content", ""), msg.get("content", "")
             merged_content = (
                 (prev_content + "\n\n" + new_content) if prev_content and new_content else (prev_content or new_content)
             )
-            had_api_sidecar = "api_content" in prev
             # Read before the marker is popped below. An unpersisted turn folded in ends the claim:
             # the dict no longer stands for durable rows only.
             if (prev.get(_DB_PERSISTED_MARKER) or prev.get(MERGED_DURABLE_ROWS)) and msg.get(_DB_PERSISTED_MARKER):
                 prev[MERGED_DURABLE_ROWS] = int(prev.get(MERGED_DURABLE_ROWS) or 1) + 1
             else:
                 prev.pop(MERGED_DURABLE_ROWS, None)
-            prev["content"] = merged_content
             # The clean-text persist override must replace only the absorbed turn, never the
-            # unanswered text before it; kept across replay passes (an empty turn absorbs too).
-            if prev_content:
+            # unanswered text before it; keep the earliest merge boundary across 3+ consecutive merges
+            # so footerless legacy todo stripping never truncates middle follow-ups.
+            if prev_content and MERGED_TURN_PREFIX not in prev:
                 prev[MERGED_TURN_PREFIX] = prev_content
-            # Merged content invalidates the api_content sidecar; drop it so replay cannot use stale bytes.
-            drop_stale_api_content(prev)
+            sidecars_changed = merge_user_sidecars(prev, msg, merged_content=merged_content)
             # A display-marker row (e.g. a model-switch marker persisted as role=user on
             # purpose) merging with a plain user row must not bury the plain row's
             # addressable identity: keeping the marker's display_kind hides the merged pair
@@ -1707,7 +1722,7 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
                 prev.pop(_DB_PERSISTED_MARKER, None)
             # Pop the persist marker only when the durable row actually changed: a merge that
             # reproduces the persisted bytes (e.g. an empty incoming turn) keeps its stamp.
-            if merged_content != prev_content or had_api_sidecar:
+            if merged_content != prev_content or sidecars_changed:
                 prev.pop(_DB_PERSISTED_MARKER, None)
             _remember_absorbed_row(prev, msg, folded=True)
             repairs += 1

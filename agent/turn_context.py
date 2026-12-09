@@ -1124,9 +1124,16 @@ def _stamp_api_content_sidecar(
     live_content = _turn_user_msg.get("content")
     from agent.session_persistence import _persist_lock, durable_user_row_content
     # Match the row the flush wrote (persist override = clean transcript), not the live bytes.
+    # Compose onto any existing string api_content sidecar (e.g. a todo snapshot folded at preflight
+    # compaction) so neither sidecar overwrites the other.
+    existing_api = _turn_user_msg.get("api_content")
+    api_base = existing_api if isinstance(existing_api, str) and existing_api else (live_content or "")
+    composed_api = compose_user_api_content(api_base, ext_prefetch_cache, plugin_user_context)
+    if composed_api is None and isinstance(existing_api, str) and existing_api:
+        composed_api = existing_api
     durable_content, _api_content = durable_user_row_content(
         agent, _turn_user_msg, live_content,
-        compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context),
+        composed_api,
     )
     if _api_content is None or _api_content == durable_content:
         return
@@ -1243,9 +1250,10 @@ def build_turn_context(
     # Guard stdio against OSError from broken pipes (systemd/headless/daemon).
     install_safe_stdio()
 
-    # Reset first: a cached gateway agent must never carry the previous turn's bot author into a human turn.
+    # Reset first: a cached gateway agent must never carry the previous turn's bot author or MoA flag into a human turn.
     turn_author = parse_turn_author(turn_author)
     agent._turn_author = turn_author
+    agent._moa_active = moa_active
 
     # Recover a rotated session before binding log/turn ids or copying client history so
     # everything in this turn belongs to the canonical child.

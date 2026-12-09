@@ -582,13 +582,65 @@ def format_steer_marker(steer_text: str) -> str:
 STEER_DISPLAY_KIND = "steer"
 
 
-def steer_user_row(steer_text: str) -> dict[str, Any]:
+def steer_user_row(steer_text: str, *, display_metadata: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """The standalone ``role:user`` row a mid-turn /steer is delivered as (after the newest tool
     result). Its own row — never smeared onto the already-persisted tool row, which append-only
     persistence would leave divergent from the live request — and typed so the alternation repair
     never merges the next real prompt into it and history renderers can label it."""
-    return {"role": "user", "content": format_steer_marker(steer_text).lstrip(),
-            "display_kind": STEER_DISPLAY_KIND}
+    row: dict[str, Any] = {
+        "role": "user",
+        "content": format_steer_marker(steer_text).lstrip(),
+        "display_kind": STEER_DISPLAY_KIND,
+    }
+    if isinstance(display_metadata, dict) and display_metadata:
+        row["display_metadata"] = dict(display_metadata)
+    return row
+
+
+def consume_pending_steer_display_metadata(agent: Any, steer_text: str) -> Optional[dict[str, Any]]:
+    """Pop server-stamped ``display_metadata`` recorded when in-place steer *steer_text* was accepted."""
+    pending = getattr(agent, "_pending_steer_display_metadata", None)
+    if not isinstance(pending, list) or not pending:
+        return None
+    cleaned = steer_text.strip()
+    if not cleaned:
+        return None
+    matched: list[dict[str, Any]] = []
+    if cleaned == "\n".join(entry[0] for entry in pending if isinstance(entry, tuple) and len(entry) == 2):
+        matched = [entry[1] for entry in pending if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[1], dict)]
+        pending.clear()
+    else:
+        for idx, entry in enumerate(pending):
+            if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == cleaned and isinstance(entry[1], dict):
+                matched = [entry[1]]
+                pending.pop(idx)
+                break
+    if not matched:
+        return None
+    if len(matched) == 1:
+        return dict(matched[0])
+    authors = [m.get("author") for m in matched]
+    if authors and all(a == authors[0] for a in authors) and isinstance(authors[0], dict):
+        return {"author": dict(authors[0])}
+    return None
+
+
+def redirect_user_row(agent: Any, text: str, correction: str) -> dict[str, Any]:
+    """Build an active-turn redirect user row carrying any server-stamped ``display_metadata``."""
+    redirect_meta = getattr(agent, "_pending_redirect_display_metadata", None)
+    if redirect_meta is not None:
+        agent._pending_redirect_display_metadata = None
+    row: dict[str, Any] = {"role": "user", "content": text, "api_content": correction}
+    if isinstance(redirect_meta, dict) and redirect_meta:
+        row["display_metadata"] = dict(redirect_meta)
+    return row
+
+
+def clear_turn_correction_state(agent: Any) -> None:
+    """Clear per-turn MoA and correction metadata state so cached agents never leak across turns."""
+    agent._moa_active = False
+    agent._pending_redirect_display_metadata = None
+    agent._pending_steer_display_metadata = None
 
 
 STEER_CHANNEL_NOTE = (

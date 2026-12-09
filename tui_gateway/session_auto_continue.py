@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from typing import Any
 
 from .method_ctx import bind_module
 
@@ -146,7 +147,8 @@ def _ac_inflight_original(session: dict) -> str:
 
 
 def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[str] | None = None,
-                    turn_author: dict | None = None) -> dict | None:
+                    turn_author: dict | None = None, display_metadata: dict | None = None,
+                    display_kind: str | None = None) -> dict | None:
     """Queue a message for the next turn. Text-only arrivals share a slot and merge losslessly (like the
     consecutive-user merge in ``repair_message_sequence``); image-bearing and authored ones stay separate
     envelopes so attachment chronology and the sender survive. ``transport`` is pinned so the drained turn
@@ -161,11 +163,17 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     # A text-only self-copy of the live prompt would restart it on drain; an authored copy is another sender's message.
     if text_only and not turn_author and text.strip() == _ac_inflight_original(session) != "":
         return None
+    if display_metadata is None and display_kind is None and not turn_author and isinstance(text, str):
+        display_metadata = _consume_pending_correction_metadata(session, text)
     queued = {"text": text, "transport": transport, **({"image_paths": image_paths} if image_paths else {}),
-              **({"turn_author": turn_author} if turn_author else {})}
+              **({"turn_author": turn_author} if turn_author else {}),
+              **({"_queued_display_metadata": dict(display_metadata)} if isinstance(display_metadata, dict) and display_metadata else {})}
     existing = session.get("queued_prompt")
+    existing_author = (existing.get("_queued_display_metadata") or {}).get("author") if isinstance(existing, dict) else None
+    incoming_author = display_metadata.get("author") if isinstance(display_metadata, dict) else None
     if (existing and text_only and not turn_author and isinstance(existing.get("text"), str)
             and not existing.get("image_paths") and not existing.get("turn_author")
+            and existing_author == incoming_author
             and not session.get("queued_prompts")):
         prev = existing["text"]
         existing["text"] = f"{prev}\n\n{text}" if prev and text else (prev or text)
@@ -244,7 +252,61 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
     threading.Thread(target=interrupt, daemon=True, name=f"busy-interrupt-{sid}").start()
 
 
-def _ac_try_correction(rid, session: dict, agent: Any, method: str, plain_text: str, status: str) -> dict | None:
+def _consume_pending_correction_metadata(session: dict, text: str) -> dict | None:
+    """Recover server-stamped ``display_metadata`` for leftover in-place corrections re-enqueued after turn end."""
+    pending = session.get("_pending_correction_metadata")
+    if not isinstance(pending, list) or not pending:
+        return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    matched: list[dict] = []
+    if cleaned == "\n".join(entry_text for entry_text, _ in pending):
+        matched = [meta for _, meta in pending]
+        session.pop("_pending_correction_metadata", None)
+    else:
+        for idx, (entry_text, meta) in enumerate(pending):
+            if entry_text == cleaned:
+                matched = [meta]
+                pending.pop(idx)
+                if not pending:
+                    session.pop("_pending_correction_metadata", None)
+                break
+    if not matched:
+        return None
+    if len(matched) == 1:
+        return dict(matched[0])
+    authors = [m.get("author") for m in matched]
+    if authors and all(a == authors[0] for a in authors) and isinstance(authors[0], dict):
+        return {"author": dict(authors[0])}
+    return None
+
+
+def _record_correction_display_metadata(
+    session: dict, agent: Any, method: str, plain_text: str, display_metadata: dict | None,
+) -> None:
+    if not (isinstance(display_metadata, dict) and display_metadata):
+        return
+    session.setdefault("_pending_correction_metadata", []).append((plain_text, dict(display_metadata)))
+    if method == "steer":
+        existing_steer = getattr(agent, "_pending_steer_display_metadata", None)
+        if not isinstance(existing_steer, list):
+            existing_steer = []
+            agent._pending_steer_display_metadata = existing_steer
+        existing_steer.append((plain_text, dict(display_metadata)))
+    elif method == "redirect":
+        existing_meta = getattr(agent, "_pending_redirect_display_metadata", None)
+        if isinstance(existing_meta, dict) and existing_meta.get("author") != display_metadata.get("author"):
+            merged_meta = {k: v for k, v in existing_meta.items() if k != "author"}
+            agent._pending_redirect_display_metadata = merged_meta or None
+        else:
+            agent._pending_redirect_display_metadata = dict(display_metadata)
+
+
+def _ac_try_correction(
+    rid, session: dict, agent: Any, method: str, plain_text: str, status: str,
+    *, display_metadata: dict | None = None,
+) -> dict | None:
     """Apply ``agent.<method>(plain_text)`` (steer/redirect); on acceptance record the correction, scrub stale
     self-duplicates so the live turn's original text is not re-fired after settle, and return the ``status`` reply.
     None → caller falls through to the queue path."""
@@ -254,6 +316,7 @@ def _ac_try_correction(rid, session: dict, agent: Any, method: str, plain_text: 
     except Exception:
         return None
     with session["history_lock"]:
+        _record_correction_display_metadata(session, agent, method, plain_text, display_metadata)
         _record_inflight_correction(session, plain_text)
         _drop_queued_duplicates_of_inflight_user(session)
         session["last_active"] = time.time()
@@ -289,7 +352,8 @@ def _session_compression_in_flight(session: dict) -> bool:
     return isinstance(holder, str) and bool(holder)
 
 
-def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | None) -> None:
+def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | None,
+                             display_metadata: dict | None = None) -> None:
     """Make a queued prompt durable the moment it is accepted. Writes the user row through the same
     #111868 machinery as an idle submit (so a cold ``session.resume`` sees it and a restart cannot lose
     it) and attaches the durable dict to the QUEUE ENVELOPE — never ``session["_submit_user_row"]``, the
@@ -338,13 +402,17 @@ def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | 
     # ``display_metadata`` marker: ``reopen_session`` retires still-marked rows after a restart
     # discarded the in-memory queue (#125577); the drain's replacement row is unmarked.
     from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
+    row_metadata = display_metadata if isinstance(display_metadata, dict) else envelope.get("_queued_display_metadata")
     staged = _write_submit_user_row(
         session, envelope.get("text"), display_kind,
-        accept_metadata={QUEUED_PROMPT_METADATA_KEY: True})
+        accept_metadata={QUEUED_PROMPT_METADATA_KEY: True},
+        display_metadata=row_metadata)
     if staged is not None:
         envelope["_submit_user_row"] = staged
         if display_kind:
             envelope["_queued_display_kind"] = display_kind
+        if isinstance(row_metadata, dict) and row_metadata:
+            envelope["_queued_display_metadata"] = dict(row_metadata)
 
 
 def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatching: bool = False) -> dict | None:
@@ -366,12 +434,17 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatchin
     # The DISPATCHING envelope's replacement carries no marker (its turn adopts the row immediately);
     # still-queued envelopes keep the never-drained marker (#125577) so a restart between drains
     # retires the row rather than gluing the never-run prompt into the previous turn.
+    queued_metadata = queued.get("_queued_display_metadata")
     if is_dispatching:
-        _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"))
+        _persist_submit_user_row(
+            session, queued.get("text"), queued.get("_queued_display_kind"),
+            display_metadata=queued_metadata)
     else:
         from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
-        _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"),
-                                 accept_metadata={QUEUED_PROMPT_METADATA_KEY: True})
+        _persist_submit_user_row(
+            session, queued.get("text"), queued.get("_queued_display_kind"),
+            accept_metadata={QUEUED_PROMPT_METADATA_KEY: True},
+            display_metadata=queued_metadata)
     fresh = session.get("_submit_user_row")
     if not (isinstance(fresh, dict) and isinstance(fresh.get("_row_id"), int)):
         return None  # re-append wrote nothing: keep the accept-time row active
@@ -398,7 +471,8 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatchin
 
 
 def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any, queued: bool = False,
-                        turn_author: dict | None = None, display_kind: str | None = None) -> dict | None:
+                        turn_author: dict | None = None, display_kind: str | None = None,
+                        display_metadata: dict | None = None) -> dict | None:
     """Apply ``display.busy_input_mode`` to a mid-turn prompt instead of rejecting it (rejection made clients busy-retry
     and drop sends): ``interrupt`` (default) → redirect, falling back to hard interrupt + queue; ``queue`` → queue only;
     ``steer`` → inject after the current atomic action. ``queued=True`` (client queue drain) forces queue mode: a "run
@@ -421,13 +495,15 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
     plain_text = _coerce_message_text(text).strip() if not image_paths and _is_text_only_busy_payload(text) else ""
     # Text-only corrections steer/redirect in place when supported; media payloads and older agents fall through to
     # the proven interrupt + queue path.
-    if plain_text and agent is not None:
+    if plain_text and agent is not None and not turn_author and display_kind != "hidden":
         supported = {
             "steer": hasattr(agent, "steer"),
             "interrupt": getattr(agent, "_supports_active_turn_redirect", False) is True and hasattr(agent, "redirect")}
         method, status = {"steer": ("steer", "steered"), "interrupt": ("redirect", "redirected")}.get(mode, (None, None))
         if (method and supported[mode]
-                and (resp := _ac_try_correction(rid, session, agent, method, plain_text, status)) is not None):
+                and (resp := _ac_try_correction(
+                    rid, session, agent, method, plain_text, status, display_metadata=display_metadata,
+                )) is not None):
             return resp
     # Queue before asking the live turn to stop. Never call a provider/compute-host method under history_lock: an
     # interrupt can wait behind the op it cancels.
@@ -436,11 +512,13 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
             if image_paths:
                 session["attached_images"] = image_paths + list(session.get("attached_images", []))
             return None
-        envelope = _enqueue_prompt(session, text, transport, image_paths=image_paths, turn_author=turn_author)
+        envelope = _enqueue_prompt(
+            session, text, transport, image_paths=image_paths, turn_author=turn_author,
+            display_metadata=display_metadata, display_kind=display_kind)
         # Durable AT ACCEPT (not when the turn runs): a cold resume sees the queued message and a
         # backend restart cannot lose it. Lives on the envelope, never the shared session slot.
         if envelope is not None:
-            _persist_queued_user_row(session, envelope, display_kind)
+            _persist_queued_user_row(session, envelope, display_kind, display_metadata=display_metadata)
         session["last_active"] = time.time()
     # Attachments need their own model invocation: queue without cancelling so the user gets both results in order.
     # ``steer`` must NEVER escalate to a hard interrupt: it would kill the live turn AND drop ``AIAgent._pending_steer``
@@ -484,6 +562,11 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     kwargs: dict = {"queued_prompt_generation": queue_generation}
     if queued.get("image_paths"):
         kwargs["image_paths"] = queued["image_paths"]
+    if queued.get("_queued_display_kind"):
+        kwargs["display_kind"] = queued["_queued_display_kind"]
+    queued_meta = queued.get("_queued_display_metadata")
+    if isinstance(queued_meta, dict) and queued_meta:
+        kwargs["display_metadata"] = dict(queued_meta)
     # Re-place the accept-time rows (if any) at the transcript END before the turn's rows follow
     # them, and slot the dispatching envelope's fresh row for adoption. EVERY queued envelope is
     # re-placed in acceptance order: a later-accepted prompt's row must never sit behind while an

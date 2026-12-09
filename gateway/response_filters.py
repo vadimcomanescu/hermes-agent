@@ -332,11 +332,56 @@ def display_metadata_for_event(event: Any) -> dict:
     return {**_producer_card(event), **({"title_preview": preview} if preview else {})}
 
 
+_NON_HUMAN_PLATFORM_VALUES = frozenset({"webhook", "msgraph_webhook", "api_server"})
+
+
+def _is_human_authored_event(event: Any) -> bool:
+    """True only when server-side event provenance proves a human sender.
+
+    Never inferred from inbound text; fails closed on internal/heartbeat/typed
+    machinery events, relayed bot turns, webhook/API-server platforms, hosted-room
+    submissions, and non-viewer canonical local admissions.
+    """
+    if event is None:
+        return False
+    if getattr(event, "internal", False) or getattr(event, "_heartbeat_session_id", None):
+        return False
+    raw_meta = getattr(event, "metadata", None) or {}
+    if raw_meta.get("turn_author"):
+        return False
+    if display_kind_for_event(event) is not None:
+        return False
+    if str(getattr(event, "message_id", "") or "").startswith("hosted:"):
+        return False
+    from gateway.session_display import admission_submission
+    if str(admission_submission(event).get("submission_id") or "").startswith("hosted:"):
+        return False
+    source = getattr(event, "source", None)
+    if getattr(source, "is_bot", False):
+        return False
+    platform = getattr(event, "platform", None) or getattr(source, "platform", None)
+    platform_val = getattr(platform, "value", platform)
+    if isinstance(platform_val, str) and platform_val.lower() in _NON_HUMAN_PLATFORM_VALUES:
+        return False
+    from gateway.session_ingress import admission_author, executing_admission, viewer_turn
+    if (isinstance(platform_val, str) and platform_val.lower() == "local"
+            and executing_admission.get() and viewer_turn.get() is None):
+        return False
+    admitted = admission_author.get()
+    if isinstance(admitted, dict) and (admitted.get("is_bot") or admitted.get("kind") == "bot"):
+        return False
+    return True
+
+
 def persisted_user_metadata_for_event(event: Any) -> dict:
     """The user row's display metadata: ``display_metadata_for_event`` plus the canonical admission's
-    ``submission_id``, which lets a client match a send whose ack it never received to its stored row."""
+    ``submission_id`` (which lets a client match a send whose ack it never received to its stored row)
+    and server-stamped ``author`` provenance when the event came from a human sender."""
     from gateway.session_display import admission_submission
-    return {**display_metadata_for_event(event), **admission_submission(event)}
+    meta = {**display_metadata_for_event(event), **admission_submission(event)}
+    if _is_human_authored_event(event):
+        meta.setdefault("author", {"kind": "human"})
+    return meta
 
 
 def is_machinery_display_kind(display_kind: Any) -> bool:

@@ -152,6 +152,8 @@ def _normalize_import_message(message: dict[str, Any], message_index: int) -> di
             non_finite = _import_non_finite_path(json_value, f"{message_path}.{field}")
             if non_finite is not None:
                 raise ValueError(f"non-finite number at {non_finite}")
+    from session_rules.provenance import strip_untrusted_author
+    strip_untrusted_author(clean_message, _import_load_json, message_path)
     return clean_message
 
 

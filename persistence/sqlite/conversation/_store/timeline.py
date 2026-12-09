@@ -6,8 +6,8 @@ import re
 from contextlib import contextmanager
 from itertools import takewhile
 from session_rules.turns import (
-    STEER_DISPLAY_KIND, flatten_message_text, project_compaction_message_for_display, steer_marker_text,
-    user_originated_turn_view,
+    STEER_DISPLAY_KIND, flatten_message_text, is_trusted_human_user_row, project_compaction_message_for_display,
+    steer_marker_text, user_originated_turn_view,
 )
 from persistence.sqlite.conversation._store.compaction_display import display_copy_order_sql, not_a_later_tool_copy_sql
 from persistence.sqlite.conversation._store.messages import (
@@ -58,7 +58,7 @@ def _prompt_preview(db, content, display_kind, summary, display_metadata):
     if not isinstance(content, str):
         return ""
     text = " ".join(content.split())
-    if not text or _SYNTHETIC_PROMPT.match(text):
+    if not text or (not is_trusted_human_user_row(message) and _SYNTHETIC_PROMPT.match(text)):
         return ""
     return text if len(text) <= 120 else text[:119].rstrip() + "…"
 

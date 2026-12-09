@@ -309,7 +309,8 @@ class TestNoticeStripLifecycle:
             original, "sys", approx_tokens=120_000
         )
         db.close()
-        tail_text = str(compressed[-1]["content"])
+        assert compressed[-1]["content"] == "keep this human text"
+        tail_text = str(compressed[-1]["api_content"])
         assert tail_text.count(TODO_INJECTION_HEADER) == 1
         assert tail_text.count(_PRUNED_SKILL_RELOAD_NOTICE_HEADER) == 1
         assert "stale task" not in tail_text

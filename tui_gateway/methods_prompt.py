@@ -641,7 +641,7 @@ def _reopen_if_finalized(db, session_id: str) -> None:
             persistence.sessions.reopen(session_id)
 
 
-def _persist_session_row_for_submit(rid, session, text=None, display_kind=None):
+def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, display_metadata=None):
     """Lazily persist the DB row now that the user sent a message (a branch becomes real
     here), then the message itself (#111868: a freeze during the first build must leave a
     resumable transcript); the error reply is the only user-visible signal (desktop maps it to a toast)."""
@@ -661,7 +661,7 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None):
             with _session_db(session) as db:
                 if db is not None:
                     _reopen_if_finalized(db, str(session.get("session_key") or ""))
-            _persist_submit_user_row(session, text, display_kind)
+            _persist_submit_user_row(session, text, display_kind, display_metadata=display_metadata)
             return None
     except Exception as exc:
         failure = describe_storage_failure(exc)
@@ -856,6 +856,21 @@ def _claim_submit_turn(
 from gateway.session_surface import SURFACES as _CLIENT_SURFACES
 
 
+def _stamp_submit_display_metadata(
+    display_metadata: dict | None, display_kind: str | None, turn_author: dict | None, internal_hosted_submit: bool,
+) -> dict | None:
+    """Attach server-only ``display_metadata["author"]`` without accepting client-supplied author keys."""
+    if turn_author is not None:
+        stamped_author = {
+            **{k: v for k, v in turn_author.items() if k in ("id", "name", "handle") and isinstance(v, str) and v},
+            "kind": "bot",
+        }
+        return {**(display_metadata or {}), "author": stamped_author}
+    if not internal_hosted_submit and display_kind != "hidden":
+        return {**(display_metadata or {}), "author": {"kind": "human"}}
+    return display_metadata
+
+
 @method("prompt.submit")
 def _(rid, params: dict) -> dict:
     from hermes_cli.input_sanitize import sanitize_user_prompt_text
@@ -892,6 +907,8 @@ def _(rid, params: dict) -> dict:
     hosted_images = params.get("_hosted_images")
     internal_hosted_submit = (
         hosted_task is not None or hosted_terminal_callback is not None or hosted_images is not None)
+    display_metadata = _stamp_submit_display_metadata(
+        display_metadata, display_kind, turn_author, internal_hosted_submit)
     err = (
         _hosted_submit_error(rid, session, hosted_task, hosted_terminal_callback, hosted_images)
         if internal_hosted_submit else _legacy_group_fence_error(rid, session, params))
@@ -948,7 +965,7 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4009, "session busy")
         busy_response = _handle_busy_submit(
             rid, sid, session, text, busy_transport, queued=bool(params.get("queued")), turn_author=turn_author,
-            display_kind=display_kind)
+            display_kind=display_kind, display_metadata=display_metadata)
         if busy_response is not None:
             return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
@@ -994,7 +1011,8 @@ def _(rid, params: dict) -> dict:
         logger.warning(
             "compute-host dispatch failed for session %s; falling back inline: %s", sid,
             isolated_response["error"].get("message", "unknown error"))
-    if (err := _persist_session_row_for_submit(rid, session, text, display_kind)) is not None:
+    if (err := _persist_session_row_for_submit(
+            rid, session, text, display_kind, display_metadata=display_metadata)) is not None:
         return err
     # Capture before starting the worker: it consumes the staging dict and may finish before the RPC returns.
     staged_user = session.get("_submit_user_row") or {}

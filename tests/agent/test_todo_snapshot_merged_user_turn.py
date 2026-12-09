@@ -41,10 +41,11 @@ def test_user_turn_merged_after_a_snapshot_survives_the_next_boundary():
     # Snapshot folded into the trailing user row, then a merged follow-up.
     rows = _boundary_then_merge(agent, [{"role": "user", "content": "first request"}], "SECOND: update the docs")
     _fold_todo_snapshot(agent, rows)
-    content = rows[-1]["content"]
-    assert content.startswith("first request\n\nSECOND: update the docs\n\n" + TODO_INJECTION_HEADER)
+    assert rows[-1]["content"] == "first request\n\nSECOND: update the docs"
+    api_content = rows[-1]["api_content"]
+    assert api_content.startswith("first request\n\nSECOND: update the docs\n\n" + TODO_INJECTION_HEADER)
     # The stale block is replaced, never stacked.
-    assert content.count(TODO_INJECTION_HEADER) == 1 and content.count("step two") == 1
+    assert api_content.count(TODO_INJECTION_HEADER) == 1 and api_content.count("step two") == 1
     # The durable current-turn override keeps the earlier unanswered turn too.
     agent._persist_user_message_override = "SECOND: update the docs"
     persisted, _ = durable_user_row_content(agent, rows[-1], rows[-1]["content"], None)
@@ -67,9 +68,10 @@ def test_block_folded_before_the_footer_keeps_the_turn_merged_after_it():
     rows, _ = _merge_consecutive_users([{"role": "user", "content": legacy}, {"role": "user", "content": "SECOND"}])
     assert rows[-1][MERGED_TURN_PREFIX] == legacy
     _fold_todo_snapshot(agent, rows)
-    content = rows[-1]["content"]
-    assert content.startswith("first request\n\nSECOND\n\n" + TODO_INJECTION_HEADER)
-    assert content.count(TODO_INJECTION_HEADER) == 1
+    assert rows[-1]["content"] == "first request\n\nSECOND"
+    api_content = rows[-1]["api_content"]
+    assert api_content.startswith("first request\n\nSECOND\n\n" + TODO_INJECTION_HEADER)
+    assert api_content.count(TODO_INJECTION_HEADER) == 1
 
 
 @pytest.mark.parametrize(
@@ -90,6 +92,7 @@ def test_next_boundary_removes_the_whole_block_and_keeps_the_followup_bytes(task
     store.write([{"id": "1", "content": task, "status": "completed"},
                  {"id": "2", "content": "next step", "status": "pending"}])
     _fold_todo_snapshot(agent, rows)
-    content = rows[-1]["content"]
-    assert content.startswith(f"first request\n\n{followup}\n\n{TODO_INJECTION_HEADER}\n- [ ] 2. next step")
-    assert content.count(TODO_INJECTION_HEADER) == 1 and "STALE" not in content
+    assert rows[-1]["content"] == f"first request\n\n{followup}"
+    api_content = rows[-1]["api_content"]
+    assert api_content.startswith(f"first request\n\n{followup}\n\n{TODO_INJECTION_HEADER}\n- [ ] 2. next step")
+    assert api_content.count(TODO_INJECTION_HEADER) == 1 and "STALE" not in api_content

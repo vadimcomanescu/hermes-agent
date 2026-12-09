@@ -197,7 +197,9 @@ def _import_int_or_bounded(value: Any, field: str, default: int) -> int:
     return number
 
 
-def _normalize_import_message(message: dict[str, Any], message_index: int) -> dict[str, Any]:
+def _normalize_import_message(
+    message: dict[str, Any], message_index: int, *, strip_author: bool = True,
+) -> dict[str, Any]:
     """Type-check one payload message; raises ValueError naming the offending field."""
     clean_message = dict(message)
     role = clean_message.get("role")
@@ -230,6 +232,9 @@ def _normalize_import_message(message: dict[str, Any], message_index: int) -> di
             non_finite = _import_non_finite_path(json_value, f"{message_path}.{field}")
             if non_finite is not None:
                 raise ValueError(f"non-finite number at {non_finite}")
+    if strip_author:
+        from session_rules.provenance import strip_untrusted_author
+        strip_untrusted_author(clean_message, _import_load_json, message_path)
     return clean_message
 
 
@@ -260,7 +265,9 @@ def _import_float_or_finite(value: Any, field: str) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
-def _normalize_import_session(raw: dict[str, Any], session_id: str, messages: list) -> dict[str, Any]:
+def _normalize_import_session(
+    raw: dict[str, Any], session_id: str, messages: list, *, strip_author: bool = True,
+) -> dict[str, Any]:
     """Type-check one payload session + its messages; raises ValueError."""
     clean_session = dict(raw)
     clean_session["id"] = session_id
@@ -281,11 +288,13 @@ def _normalize_import_session(raw: dict[str, Any], session_id: str, messages: li
             raise ValueError(f"{field} is outside SQLite's integer range")
     clean_messages: list[dict[str, Any]] = []
     for message_index, message in enumerate(messages):
-        clean_messages.append(_normalize_import_message(message, message_index))
+        clean_messages.append(_normalize_import_message(message, message_index, strip_author=strip_author))
     return {"session": clean_session, "messages": clean_messages}
 
 
-def _validate_import_payload(sessions: Sequence[Mapping[str, Any]]) -> tuple:
+def _validate_import_payload(
+    sessions: Sequence[Mapping[str, Any]], *, strip_author: bool = True,
+) -> tuple:
     """Size/shape/type validation of the whole payload; returns ``(normalized_items,
     errors)``. Every rejected entry is reported."""
     normalized: list[dict[str, Any]] = []
@@ -295,7 +304,7 @@ def _validate_import_payload(sessions: Sequence[Mapping[str, Any]]) -> tuple:
     for index, raw in enumerate(sessions):
         session_id = str(raw.get("id") or "").strip() if isinstance(raw, dict) else ""
         try:
-            item = _validate_import_session(raw, session_id, seen_ids, totals)
+            item = _validate_import_session(raw, session_id, seen_ids, totals, strip_author=strip_author)
         except ValueError as exc:
             item = {"index": index, "error": str(exc)}
             if session_id:
@@ -307,7 +316,9 @@ def _validate_import_payload(sessions: Sequence[Mapping[str, Any]]) -> tuple:
     return normalized, errors
 
 
-def _validate_import_session(raw: Any, session_id: str, seen_ids: set, totals: dict[str, int]) -> dict[str, Any]:
+def _validate_import_session(
+    raw: Any, session_id: str, seen_ids: set, totals: dict[str, int], *, strip_author: bool = True,
+) -> dict[str, Any]:
     """One payload session -> normalized item; ValueError(message) on rejection. *totals*
     accumulate before their limit check (a rejected oversize entry still counts)."""
     if not isinstance(raw, dict):
@@ -335,7 +346,7 @@ def _validate_import_session(raw: Any, session_id: str, seen_ids: set, totals: d
     totals["bytes"] += session_bytes
     if totals["bytes"] > IMPORT_MAX_TOTAL_BYTES:
         raise ValueError("import exceeds the total size limit")
-    item = _normalize_import_session(raw, session_id, messages)
+    item = _normalize_import_session(raw, session_id, messages, strip_author=strip_author)
     totals["messages"] += len(item["messages"])
     if totals["messages"] > IMPORT_MAX_TOTAL_MESSAGES:
         raise ValueError("messages exceeds the total import limit")
@@ -503,12 +514,12 @@ class SessionPortability:
         with translated():
             return self._export_all(self._store.holder(), source, include_compacted, include_inactive)
 
-    def import_sessions(self, sessions: Sequence[Mapping[str, Any]]) -> ImportResult:
+    def import_sessions(self, sessions: Sequence[Mapping[str, Any]], *, strip_author: bool = True) -> ImportResult:
         if not isinstance(sessions, (list, tuple)):
             raise ValueError("sessions must be a list")
         if len(sessions) > IMPORT_MAX_SESSIONS:
             raise ValueError(f"sessions must contain at most {IMPORT_MAX_SESSIONS} entries")
-        normalized, errors = _validate_import_payload(list(sessions))
+        normalized, errors = _validate_import_payload(list(sessions), strip_author=strip_author)
         if errors:
             return ImportResult(ok=False, imported=0, skipped=0, detached=0, errors=tuple(errors))
         holder = self._store.holder()

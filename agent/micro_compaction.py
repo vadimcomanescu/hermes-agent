@@ -549,7 +549,7 @@ class MicroCompactionMixin:
         """Merge consecutive plain-text real user turns left by a supersede. Same ``\\n\\n`` join as
         ``repair_message_sequence`` pass 2, done here so the marker and cursor are never collateral
         damage of the downstream repair. Lists untouched."""
-        from session_rules.turns import drop_stale_api_content
+        from session_rules.turns import merge_user_sidecars
 
         def _plain_user(m: Any) -> bool:
             return (
@@ -561,12 +561,12 @@ class MicroCompactionMixin:
         for msg in result:
             prev = merged[-1] if merged else None
             if prev is not None and _plain_user(msg) and _plain_user(prev):
-                prev["content"] = "\n\n".join(c for c in (prev["content"], msg["content"]) if c)
-                drop_stale_api_content(prev)  # merged content invalidates the api_content sidecar
+                merge_user_sidecars(prev, msg)
                 # The originals stay in display history as compacted rows; showing the join too
                 # would paint every merged input twice on resume.
-                prev["display_metadata"] = {**(prev.get("display_metadata") or {}),
-                                            _cc().MODEL_ONLY_DISPLAY_METADATA_KEY: True}
+                prev_meta = dict(prev.get("display_metadata") or {})
+                prev_meta[_cc().MODEL_ONLY_DISPLAY_METADATA_KEY] = True
+                prev["display_metadata"] = prev_meta
                 # The merge rewrites a live dict that may carry _db_persisted: pop the stamp
                 # and flag the finalizer to invalidate the bounded flush-scan cursor, or the
                 # merged text is identity-skipped and never reaches state.db. Same contract
