@@ -289,8 +289,52 @@ _YAML_CACHE_MAX = 8192
 # every file the others were still parsing, so a boot parsed the ~2,700 files once per thread.
 _YAML_CACHE_LOCK = threading.Lock()
 
+# Conservative raw-byte pre-filters for narrow catalog queries (e.g. category="platform" or
+# default_only=True). Only skips a file when its raw YAML unambiguously cannot match; multiline
+# scalars, escapes, flow syntax, duplicate keys, or any non-plain syntax fall through to yaml.safe_load.
+_ANY_CATEGORY_KEY_RE = re.compile(rb"""["']?category["']?[ \t]*:""")
+_SIMPLE_CATEGORY_LINE_RE = re.compile(
+    rb"""^[ \t]*category[ \t]*:[ \t]*(?:(?P<plain>[a-z]+)|"(?P<dq>[a-z]+)"|'(?P<sq>[a-z]+)')[ \t]*(?:#[^\r\n]*)?$""",
+    re.MULTILINE,
+)
+_ANY_DEFAULT_KEY_RE = re.compile(rb"""(?:^|[\r\n{,])[ \t]*["']?default["']?[ \t]*:""")
 
-def _read_yaml(path: Path) -> Any:
+
+def _raw_may_match_category(raw_bytes: bytes, category_bytes: bytes) -> bool:
+    """True unless *raw_bytes* unambiguously declares a different category than *category_bytes*."""
+    matches = _ANY_CATEGORY_KEY_RE.findall(raw_bytes)
+    if not matches:
+        return category_bytes == b"desktop"
+    if len(matches) == 1:
+        simple = _SIMPLE_CATEGORY_LINE_RE.search(raw_bytes)
+        if simple is not None:
+            found = simple.group("plain") or simple.group("dq") or simple.group("sq")
+            return found == category_bytes
+    return True
+
+
+def _raw_may_be_default(raw_bytes: bytes) -> bool:
+    """True unless *raw_bytes* has no ``default:`` key at all."""
+    return _ANY_DEFAULT_KEY_RE.search(raw_bytes) is not None
+
+
+def _cached_yaml_if_fresh(path: Path) -> tuple[bool, Any]:
+    """Return ``(True, cached_data)`` without deepcopy when *path* is already fresh in ``_YAML_CACHE``."""
+    from utils import file_cache_version
+    with _YAML_CACHE_LOCK:
+        cached = _YAML_CACHE.get(path)
+        if cached is None:
+            return False, None
+        try:
+            signature = file_cache_version(path)
+        except Exception:
+            return False, None
+        if cached[0] == signature:
+            return True, cached[1]
+    return False, None
+
+
+def _read_yaml(path: Path, *, _raw_text: Optional[str] = None) -> Any:
     """Parsed *path* (``{}`` when empty, ``None`` + warning when unreadable). An unchanged file (same
     ``utils.file_cache_version``) is parsed once per process, however many threads read it at once: every
     install of a default-plugins pass reads the whole in-tree catalog, thousands of files, again; the caller
@@ -303,7 +347,8 @@ def _read_yaml(path: Path) -> Any:
             if cached is not None and cached[0] == signature:
                 data = cached[1]
             else:
-                data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+                text = _raw_text if _raw_text is not None else path.read_text(encoding="utf-8-sig")
+                data = yaml.safe_load(text) or {}
                 if len(_YAML_CACHE) >= _YAML_CACHE_MAX:
                     _YAML_CACHE.clear()
                 _YAML_CACHE[path] = (signature, data)
@@ -324,21 +369,66 @@ def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:
 
 # ── In-tree catalog ──────────────────────────────────────────────────────────
 
-def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]:
+def load_catalog(
+    catalog_dir: Optional[Path] = None,
+    *,
+    category: Optional[str] = None,
+    default_only: bool = False,
+) -> list[PluginCatalogEntry]:
     """Every valid ``*.yaml`` entry in the catalog dir (``removed.yaml`` excluded), sorted by file name.
-    Malformed entries are skipped with a warning — never raises."""
+    Malformed entries are skipped with a warning — never raises.
+
+    When *category* or *default_only* is set, files whose raw text unambiguously cannot match are
+    skipped before invoking ``yaml.safe_load`` so narrow startup scans (e.g. ``category="platform"``
+    or ``default_only=True``) do not parse thousands of unrelated YAML entries.
+    """
     root = catalog_dir or get_catalog_dir()
     if not root.is_dir():
         return []
     entries = []
+    filtering = category is not None or default_only
+    category_bytes = category.encode("utf-8") if category is not None else None
     for path in sorted(root.glob("*.yaml")):
         if path.name == "removed.yaml":
             continue
-        data = _read_yaml(path)
+        raw_text: Optional[str] = None
+        if filtering:
+            hit, cached_data = _cached_yaml_if_fresh(path)
+            if hit:
+                if not isinstance(cached_data, dict):
+                    continue
+                if category is not None and str(cached_data.get("category") or "desktop") != category:
+                    continue
+                if default_only and not _default_here(cached_data.get("default")):
+                    continue
+            else:
+                try:
+                    raw_bytes = path.read_bytes()
+                except Exception as exc:
+                    logger.warning("Plugin catalog: failed to read %s: %s", path, exc)
+                    continue
+                if category_bytes is not None and not _raw_may_match_category(raw_bytes, category_bytes):
+                    continue
+                if default_only and not _raw_may_be_default(raw_bytes):
+                    continue
+                try:
+                    raw_text = raw_bytes.decode("utf-8-sig")
+                except Exception as exc:
+                    logger.warning("Plugin catalog: failed to read %s: %s", path, exc)
+                    continue
+        data = _read_yaml(path, _raw_text=raw_text)
         entry = entry_from_mapping(data, str(path)) if data is not None else None
-        if entry is not None:
-            entries.append(entry)
+        if entry is None:
+            continue
+        if category is not None and entry.category != category:
+            continue
+        if default_only and not entry.default:
+            continue
+        entries.append(entry)
     return entries
+
+
+load_catalog._accepts_filter_kwargs = True  # type: ignore[attr-defined]
 
 
 def load_removed_list(catalog_dir: Optional[Path] = None) -> list[RemovedEntry]:
@@ -649,7 +739,31 @@ def _prefer_in_tree_entry(tree: PluginCatalogEntry, live: PluginCatalogEntry, tr
     return False
 
 
-def entries_from_live_payload(data: Any) -> Optional[list[PluginCatalogEntry]]:
+def _call_catalog_loader(loader: Any, *args: Any, category: Optional[str] = None, default_only: bool = False) -> Any:
+    """Pass narrow filter kwargs to our loaders while keeping monkeypatched zero-arg test stubs working."""
+    if (category is not None or default_only) and getattr(loader, "_accepts_filter_kwargs", False):
+        return loader(*args, category=category, default_only=default_only)
+    return loader(*args)
+
+
+def _load_in_tree_by_name(name: str) -> Optional[PluginCatalogEntry]:
+    """Load one in-tree catalog entry by its conventional ``<name>.yaml`` filename, if present."""
+    if not _NAME_RE.match(name):
+        return None
+    path = get_catalog_dir() / f"{name}.yaml"
+    if not path.is_file():
+        return None
+    data = _read_yaml(path)
+    entry = entry_from_mapping(data, str(path)) if data is not None else None
+    return entry if entry is not None and entry.name == name else None
+
+
+def entries_from_live_payload(
+    data: Any,
+    *,
+    category: Optional[str] = None,
+    default_only: bool = False,
+) -> Optional[list[PluginCatalogEntry]]:
     """Parse and merge a live-catalog JSON payload with the in-tree catalog (newer pin wins).
     Returns ``None`` when *data* is not a valid non-empty catalog payload."""
     if not isinstance(data, dict):
@@ -657,17 +771,54 @@ def entries_from_live_payload(data: Any) -> Optional[list[PluginCatalogEntry]]:
     raw_entries = data.get("entries")
     if not isinstance(raw_entries, list) or not raw_entries:
         return None
-    entries = [e for i, raw in enumerate(raw_entries)
-               if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URL}#{i}")) is not None]
-    if not entries:
-        return None
-    in_tree = {e.name: e for e in load_catalog()}
+    filtering = category is not None or default_only
+    if not filtering:
+        entries = [e for i, raw in enumerate(raw_entries)
+                   if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URL}#{i}")) is not None]
+        if not entries:
+            return None
+        in_tree = {e.name: e for e in load_catalog()}
+    else:
+        in_tree = {
+            e.name: e
+            for e in _call_catalog_loader(load_catalog, category=category, default_only=default_only)
+        }
+        filtered_raw = [
+            (i, raw) for i, raw in enumerate(raw_entries)
+            if isinstance(raw, dict)
+            and (
+                category is None
+                or str(raw.get("category") or "desktop") == category
+                or str(raw.get("name") or "") in in_tree
+            )
+            and (not default_only or _default_here(raw.get("default")) or str(raw.get("name") or "") in in_tree)
+        ]
+        entries = [e for i, raw in filtered_raw
+                   if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URL}#{i}")) is not None]
+        if not entries:
+            # Valid non-empty live doc with zero entries matching the narrow filter: return []
+            # rather than None so callers do not mistake an empty category for a broken payload.
+            if any(isinstance(raw, dict) and raw.get("name") for raw in raw_entries):
+                return []
+            return None
+        # If an entry changed category or default status between in-tree and live, still resolve
+        # its single in-tree YAML by filename so pin-precedence and curated fields stay exact.
+        for e in entries:
+            if e.name not in in_tree:
+                extra = _load_in_tree_by_name(e.name)
+                if extra is not None:
+                    in_tree[e.name] = extra
     live_t, tree_t = _live_generated_time(data), in_tree_catalog_time()
     tree_is_newer = (tree_t > live_t) if (live_t is not None and tree_t is not None) else None
     raw_by_name = {str(raw.get("name")): raw for raw in raw_entries if isinstance(raw, dict)}
-    return [in_tree[e.name] if e.name in in_tree and _prefer_in_tree_entry(in_tree[e.name], e, tree_is_newer)
-            else _with_curated_fields(e, in_tree.get(e.name), raw_by_name.get(e.name) or {})
-            for e in entries]
+    merged = [in_tree[e.name] if e.name in in_tree and _prefer_in_tree_entry(in_tree[e.name], e, tree_is_newer)
+              else _with_curated_fields(e, in_tree.get(e.name), raw_by_name.get(e.name) or {})
+              for e in entries]
+    if category is not None:
+        merged = [e for e in merged if e.category == category]
+    if default_only:
+        merged = [e for e in merged if e.default]
+    return merged
 
 
 def live_cache_signature(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[str]:
@@ -683,7 +834,12 @@ def live_cache_signature(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[
     return f"{st.st_mtime_ns}:{st.st_size}"
 
 
-def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[list[PluginCatalogEntry]]:
+def load_catalog_cached(
+    max_age: float = LIVE_CATALOG_TTL_SECONDS,
+    *,
+    category: Optional[str] = None,
+    default_only: bool = False,
+) -> Optional[list[PluginCatalogEntry]]:
     """Merged catalog entries from the on-disk live cache when younger than *max_age* (default
     :data:`LIVE_CATALOG_TTL_SECONDS`), with ZERO network I/O. Returns ``None`` when the cache is missing,
     older, or unreadable."""
@@ -694,15 +850,27 @@ def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[l
         data = json.loads(cache.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
-    return entries_from_live_payload(data)
+    return entries_from_live_payload(data, category=category, default_only=default_only)
 
 
-def load_catalog_live() -> list[PluginCatalogEntry]:
+load_catalog_cached._accepts_filter_kwargs = True  # type: ignore[attr-defined]
+
+
+def load_catalog_live(
+    *,
+    category: Optional[str] = None,
+    default_only: bool = False,
+) -> list[PluginCatalogEntry]:
     """Entries from the live (or cached) catalog, else the in-tree catalog. When both name an entry at
     different pins the NEWER source supplies it — right after ``hermes update`` bumps an in-tree pin,
     a cache fetched before the bump must not re-install the old one (see :func:`_prefer_in_tree_entry`)."""
-    merged = entries_from_live_payload(fetch_live_catalog())
-    return merged if merged is not None else load_catalog()
+    merged = entries_from_live_payload(fetch_live_catalog(), category=category, default_only=default_only)
+    if merged is not None:
+        return merged
+    return _call_catalog_loader(load_catalog, category=category, default_only=default_only)
+
+
+load_catalog_live._accepts_filter_kwargs = True  # type: ignore[attr-defined]
 
 
 # Curated display fields a published doc older than the field does not carry. ``generated_at`` is the

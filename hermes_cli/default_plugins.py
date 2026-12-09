@@ -103,8 +103,8 @@ def _filter_defaults(entries: list) -> list:
 def default_entries() -> list:
     """Catalog entries marked default that this OS and this Hermes can run (live catalog, else in-tree).
     The tier is checked here too: the live/in-tree merge can carry ``default`` onto a community entry."""
-    from hermes_cli.plugin_catalog import load_catalog_live
-    return _filter_defaults(load_catalog_live())
+    from hermes_cli.plugin_catalog import _call_catalog_loader, load_catalog_live
+    return _filter_defaults(_call_catalog_loader(load_catalog_live, default_only=True))
 
 
 _UNPATCHED_DEFAULT_ENTRIES = default_entries
@@ -119,8 +119,12 @@ def _cached_default_entries(max_age: Optional[float] = None) -> Optional[list]:
     """
     if default_entries is not _UNPATCHED_DEFAULT_ENTRIES:
         return default_entries()
-    from hermes_cli.plugin_catalog import load_catalog_cached
-    merged = load_catalog_cached() if max_age is None else load_catalog_cached(max_age)
+    from hermes_cli.plugin_catalog import _call_catalog_loader, load_catalog_cached
+    merged = (
+        _call_catalog_loader(load_catalog_cached, default_only=True)
+        if max_age is None
+        else _call_catalog_loader(load_catalog_cached, max_age, default_only=True)
+    )
     return None if merged is None else _filter_defaults(merged)
 
 
