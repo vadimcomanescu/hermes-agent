@@ -498,9 +498,10 @@ def iter_deleted_sqlite_sidecar_holders(db_path) -> list[tuple[int, str]]:
         elif sys.platform.startswith("linux"):
             watched = _watched_sqlite_sidecar_paths(db_path)
             for pid, target, fd_path in _iter_proc_fd_targets():
+                if not target.endswith(("-wal (deleted)", "-shm (deleted)")):
+                    continue
                 canonical = canonical_sqlite_path(target)
-                if (" (deleted)" in target and canonical in watched
-                        and _fd_is_truly_unlinked(fd_path, watched[canonical])):
+                if canonical in watched and _fd_is_truly_unlinked(fd_path, watched[canonical]):
                     holders.append((pid, target))
     except Exception as exc:
         logger.debug("deleted-WAL holder scan failed for %s: %s", db_path, exc)

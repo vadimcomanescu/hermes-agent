@@ -87,6 +87,36 @@ def test_delete_journal_two_writers_still_work(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("linux")  # deleted-WAL /proc scan is Linux-only
+def test_linux_scan_skips_canonicalize_for_non_sidecar_fds(tmp_path, monkeypatch):
+    """Non-deleted and non-WAL/SHM /proc/<pid>/fd targets cannot hold an unlinked SQLite sidecar,
+    so the scan must short-circuit before calling canonical_sqlite_path() (os.path.realpath)."""
+    path = tmp_path / "state.db"
+    wal_path = os.fspath(path) + "-wal"
+    live_targets = [(1000, f"/tmp/live-file-{i}.log", f"/proc/1000/fd/{i}") for i in range(50)]
+    other_deleted = [(1001, f"/memfd:ipc-{i} (deleted)", f"/proc/1001/fd/{i}") for i in range(25)]
+    deleted_target = (2000, f"{wal_path} (deleted)", "/proc/2000/fd/9")
+
+    monkeypatch.setattr(
+        state_dbfile, "_iter_proc_fd_targets", lambda: iter([*live_targets, *other_deleted, deleted_target])
+    )
+    monkeypatch.setattr(state_dbfile, "_fd_is_truly_unlinked", lambda _fd, _watched: True)
+
+    real_canonical = state_dbfile.canonical_sqlite_path
+    seen_targets: list[str] = []
+
+    def spy_canonical(p):
+        seen_targets.append(os.fspath(p))
+        return real_canonical(p)
+
+    monkeypatch.setattr(state_dbfile, "canonical_sqlite_path", spy_canonical)
+
+    holders = iter_deleted_sqlite_sidecar_holders(path)
+    assert holders == [(2000, f"{wal_path} (deleted)")]
+    assert not any(t.startswith(("/tmp/live-file-", "/memfd:ipc-")) for t in seen_targets)
+    assert f"{wal_path} (deleted)" in seen_targets
+
+
+@pytest.mark.platforms("linux")  # deleted-WAL /proc scan is Linux-only
 def test_iter_finds_self_after_wal_unlink(tmp_path, force_wal):
     path = tmp_path / "state.db"
     db = make_db(path, "s", "held")
