@@ -58,6 +58,75 @@ def _add_system_flag(parser: argparse.ArgumentParser) -> None:
     _flag(parser, "--system", help="Target the Linux system-level gateway service")
 
 
+FAST_GATEWAY_IPC_VERBS = frozenset({"ensure", "attach", "service-status", "tickets"})
+
+
+def _configure_gateway_ensure_parser(parser: argparse.ArgumentParser) -> None:
+    from hermes_cli.gateway_runtime_cli import cmd_gateway_ensure
+
+    _flag(parser, "--json", help="Emit one credential-free JSON result (default)")
+    parser.add_argument("--timeout", default="60",
+                        help="Total startup deadline in seconds (default: 60)")
+    parser.set_defaults(func=cmd_gateway_ensure)
+
+
+def _configure_gateway_attach_parser(parser: argparse.ArgumentParser) -> None:
+    from hermes_cli.gateway_runtime_cli import cmd_gateway_attach
+
+    _flag(parser, "--json", help="Emit one JSON result (default)")
+    attach_mode = parser.add_mutually_exclusive_group()
+    _flag(attach_mode, "--start", help="Start the gateway when none serves this profile")
+    _flag(attach_mode, "--recover",
+          help="Discover first; start (or replace an older Hermes's) gateway only when it is not ready")
+    parser.add_argument("--timeout", default="60",
+                        help="Start deadline in seconds for --start/--recover (default: 60)")
+    parser.set_defaults(func=cmd_gateway_attach)
+
+
+def _configure_gateway_service_status_parser(parser: argparse.ArgumentParser) -> None:
+    from hermes_cli.gateway_runtime_cli import cmd_gateway_service_status
+
+    _flag(parser, "--json", help="Emit one JSON result (default)")
+    parser.set_defaults(func=cmd_gateway_service_status)
+
+
+def _configure_gateway_tickets_parser(parser: argparse.ArgumentParser) -> None:
+    from hermes_cli.gateway_runtime_tickets import cmd_gateway_tickets
+
+    _flag(parser, "--json", help="Emit JSON lines (default)")
+    tickets_mode = parser.add_mutually_exclusive_group(required=True)
+    _flag(tickets_mode, "--probe", help="Print the protocol version and the ticket purposes; start nothing")
+    _flag(tickets_mode, "--serve", help="Answer ticket requests on stdin until it closes")
+    parser.set_defaults(func=cmd_gateway_tickets)
+
+
+_IPC_CONFIGURATORS = {
+    "ensure": _configure_gateway_ensure_parser,
+    "attach": _configure_gateway_attach_parser,
+    "service-status": _configure_gateway_service_status_parser,
+    "tickets": _configure_gateway_tickets_parser,
+}
+
+
+def build_gateway_ipc_parser(
+    verb: str, *, add_help: bool = True, exit_on_error: bool = True,
+) -> argparse.ArgumentParser:
+    """Lean parser for local-IPC ``gateway <verb>`` hot paths (``ensure``, ``attach``,
+    ``service-status``, ``tickets``), sharing the canonical argument definitions with
+    :func:`build_gateway_parser` without constructing the other ~40 CLI subcommand parsers."""
+    configure = _IPC_CONFIGURATORS.get(verb)
+    if configure is None:
+        raise ValueError(f"Unsupported gateway IPC verb: {verb!r}")
+    parser = argparse.ArgumentParser(
+        prog=f"hermes gateway {verb}",
+        add_help=add_help,
+        exit_on_error=exit_on_error,
+    )
+    configure(parser)
+    parser.set_defaults(command="gateway", gateway_command=verb)
+    return parser
+
+
 def build_gateway_parser(
     subparsers, *, cmd_gateway: Callable, cmd_proxy: Callable, cmd_gateway_enroll: Callable
 ) -> None:
@@ -121,17 +190,13 @@ def build_gateway_parser(
     add_accept_hooks_flag(gateway_run)
     add_accept_hooks_flag(gateway_parser)
 
-    from hermes_cli.gateway_runtime_cli import cmd_gateway_attach, cmd_gateway_ensure
     gateway_ensure = gateway_subparsers.add_parser(
         "ensure", json_verb="ensure",
         help="Ensure a local runtime without installing or replacing a service",
         epilog="Exit codes: 0 ready; 2 invalid invocation; 3 incompatible; "
                "4 authorization/profile mismatch; 5 deadline; 6 draining/update-paused; "
                "7 inaccessible/conflicting supervisor. Pending startup is not readiness.")
-    _flag(gateway_ensure, "--json", help="Emit one credential-free JSON result (default)")
-    gateway_ensure.add_argument("--timeout", default="60",
-                                help="Total startup deadline in seconds (default: 60)")
-    gateway_ensure.set_defaults(func=cmd_gateway_ensure)
+    _configure_gateway_ensure_parser(gateway_ensure)
 
     gateway_attach = gateway_subparsers.add_parser(
         "attach", json_verb="attach",
@@ -142,24 +207,14 @@ def build_gateway_parser(
                     "expires 30 seconds after it is minted.",
         epilog="Exit codes: 0 attached; 2 invalid invocation; otherwise the exit code "
                "`hermes gateway ensure` gives the same verdict.")
-    _flag(gateway_attach, "--json", help="Emit one JSON result (default)")
-    attach_mode = gateway_attach.add_mutually_exclusive_group()
-    _flag(attach_mode, "--start", help="Start the gateway when none serves this profile")
-    _flag(attach_mode, "--recover",
-        help="Discover first; start (or replace an older Hermes's) gateway only when it is not ready")
-    gateway_attach.add_argument("--timeout", default="60",
-                                help="Start deadline in seconds for --start/--recover (default: 60)")
-    gateway_attach.set_defaults(func=cmd_gateway_attach)
+    _configure_gateway_attach_parser(gateway_attach)
 
-    from hermes_cli.gateway_runtime_cli import cmd_gateway_service_status
     gateway_service_status = gateway_subparsers.add_parser(
         "service-status", help="Report the login gateway service as one JSON line (read-only)",
         description="Print whether this host can run the gateway as a login service, whether it is "
                     "installed, and the saved install choice. Never starts or installs anything.")
-    _flag(gateway_service_status, "--json", help="Emit one JSON result (default)")
-    gateway_service_status.set_defaults(func=cmd_gateway_service_status)
+    _configure_gateway_service_status_parser(gateway_service_status)
 
-    from hermes_cli.gateway_runtime_tickets import cmd_gateway_tickets
     gateway_tickets = gateway_subparsers.add_parser(
         "tickets",
         help="Mint single-use HTTP and WebSocket tickets for a client that reaches the gateway over SSH",
@@ -175,11 +230,7 @@ def build_gateway_parser(
         epilog="Exit codes: 0 probe printed, or --serve ended at stdin EOF; 2 invalid invocation; "
                "otherwise (--serve with no gateway to use) the exit code `hermes gateway ensure` "
                "gives the same verdict.")
-    _flag(gateway_tickets, "--json", help="Emit JSON lines (default)")
-    tickets_mode = gateway_tickets.add_mutually_exclusive_group(required=True)
-    _flag(tickets_mode, "--probe", help="Print the protocol version and the ticket purposes; start nothing")
-    _flag(tickets_mode, "--serve", help="Answer ticket requests on stdin until it closes")
-    gateway_tickets.set_defaults(func=cmd_gateway_tickets)
+    _configure_gateway_tickets_parser(gateway_tickets)
 
     gateway_start = gateway_subparsers.add_parser(
         "start", help="Start the installed systemd/launchd background service")

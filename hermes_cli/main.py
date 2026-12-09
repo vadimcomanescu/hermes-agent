@@ -261,7 +261,11 @@ from typing import Optional
 from hermes_cli.main_ignored_config import run_command
 from hermes_cli.main_resume_args import apply_in_dir as _apply_in_dir
 from hermes_cli.subcommands.cron import build_cron_parser
-from hermes_cli.subcommands.gateway import build_gateway_parser
+from hermes_cli.subcommands.gateway import (
+    FAST_GATEWAY_IPC_VERBS,
+    build_gateway_ipc_parser,
+    build_gateway_parser,
+)
 from hermes_cli.subcommands.profile import build_profile_parser
 from hermes_cli.subcommands.model import build_model_parser
 from hermes_cli.subcommands.setup import build_setup_parser
@@ -2790,6 +2794,65 @@ def _promote_top_level_resume(args) -> None:
         args.command = "chat"
 
 
+def _is_fast_gateway_ipc_argv(argv: list[str]) -> bool:
+    """True when *argv* targets an unambiguous local-IPC ``gateway <verb>`` invocation."""
+    if os.environ.get("HERMES_DISABLE_FAST_GATEWAY_IPC_LAUNCH") == "1" or user_config_ignored():
+        return False
+    return (
+        len(argv) >= 2
+        and argv[0] == "gateway"
+        and argv[1] in FAST_GATEWAY_IPC_VERBS
+        and "-h" not in argv
+        and "--help" not in argv
+    )
+
+
+def _try_fast_gateway_ipc_launch() -> bool:
+    """Dispatch an unambiguous local-IPC ``gateway`` verb without building the full CLI tree.
+
+    Desktop runs ``gateway ensure --json`` and ``gateway attach --json`` on every connect/redial;
+    building all ~40 subcommand parsers and installing OS TLS truststore hooks does work these
+    loopback/socket verbs never use. Unknown flags, help, mutually exclusive flag conflicts, or
+    container routing fall back to normal parsing so machine-readable error output is unchanged.
+    """
+    argv = sys.argv[1:]
+    if not _is_fast_gateway_ipc_argv(argv):
+        return False
+
+    # Container routing is top-level policy and must run before host dispatch.
+    try:
+        from hermes_cli.main_container import container_exec_info
+
+        if container_exec_info():
+            return False
+    except Exception:
+        return False
+
+    parser = build_gateway_ipc_parser(
+        argv[1],
+        add_help=False,
+        exit_on_error=False,
+    )
+    try:
+        args, unknown = parser.parse_known_args(argv[2:])
+    except (argparse.ArgumentError, SystemExit, ValueError):
+        return False
+    if unknown:
+        return False
+    # `tickets` requires either --probe or --serve; parse_known_args only enforces required groups
+    # through error/SystemExit when exit_on_error=True, so guard explicitly before dispatch.
+    if argv[1] == "tickets" and not (getattr(args, "probe", False) or getattr(args, "serve", False)):
+        return False
+
+    from hermes_cli.observability.shared_metrics_disabled import set_process_surface
+
+    set_process_surface("gateway")
+    rc = run_command(args)
+    if isinstance(rc, int) and rc != 0:
+        sys.exit(rc)
+    return True
+
+
 def _try_fast_serve_launch() -> bool:
     """Dispatch an unambiguous built-in ``serve`` without the full CLI tree.
 
@@ -3213,9 +3276,14 @@ def main():
 
     # One TLS authority: trust the OS store before any outbound call resolves a
     # CA bundle (agent/ssl_verify.py). Never raises; False just means OpenSSL's paths.
-    from agent.ssl_verify import install_truststore
+    # Local-IPC gateway verbs (ensure, attach, service-status, tickets) talk only over local
+    # sockets/service managers and skip truststore setup unless they fall back to full dispatch.
+    truststore_installed = False
+    if not _is_fast_gateway_ipc_argv(sys.argv[1:]):
+        from agent.ssl_verify import install_truststore
 
-    install_truststore()
+        install_truststore()
+        truststore_installed = True
 
     # Sweep stale ``hermes.exe.old.*`` quarantine files from previous Windows
     # updates. No-op elsewhere.
@@ -3248,6 +3316,12 @@ def main():
 
         logging.getLogger(__name__).debug("pm startup check failed", exc_info=True)
 
+    if _try_fast_gateway_ipc_launch():
+        return
+    if not truststore_installed:
+        from agent.ssl_verify import install_truststore
+
+        install_truststore()
     if _try_termux_fast_tui_launch():
         return
     if _try_termux_fast_cli_launch():
