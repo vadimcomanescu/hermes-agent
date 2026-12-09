@@ -31,7 +31,7 @@ def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
     msg = messages[idx]
     if not (isinstance(msg, dict) and msg.get("role") == "user"):
         return False
-    if msg.get("content") == user_message:
+    if msg.get("content") == user_message or msg.get("_turn_input") == user_message:
         return True
     from session_rules.turns import user_originated_turn_view
 

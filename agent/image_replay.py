@@ -79,9 +79,12 @@ def _retained_data_url(ref: str) -> Optional[str]:
     from agent.image_routing import _file_to_data_url
     from gateway.session_ingress_media import native_inputs_root
 
+    root = native_inputs_root()
     path = Path(ref)
+    if not path.is_absolute():
+        path = root / path
     try:
-        if path.parent.parent != native_inputs_root() or path.is_symlink() or not path.is_file():
+        if path.parent.parent != root or path.is_symlink() or not path.is_file():
             return None
         if hashlib.sha256(path.read_bytes()).hexdigest() != path.parent.name:
             return None
@@ -102,13 +105,34 @@ def replay_frontier(total: int, keep: int) -> int:
     return (total - keep) // keep * keep if total > keep else 0
 
 
-def replay_recent_images(api_messages: list[dict[str, Any]], keep: int) -> int:
+def replay_recent_images(
+    api_messages: list[dict[str, Any]],
+    keep: int,
+    *,
+    twins: Optional[dict[int, tuple[dict[str, Any], Optional[list[dict[str, Any]]]]]] = None,
+) -> int:
     """Rebuild retained images at or after ``replay_frontier`` in place on ``api_messages`` (wire
     copies); images still live in the conversation hold slots too. Returns the number re-attached."""
+    twins = twins or {}
     slots = 0
+    twin_rows: list[tuple[dict[str, Any], dict[str, Any], Optional[list[dict[str, Any]]], int]] = []
     rows: list[tuple[dict[str, Any], list[tuple[str, Any]], int]] = []
-    for msg in api_messages:
+    for idx, msg in enumerate(api_messages):
         if msg.get("role") != "user":
+            continue
+        if idx in twins:
+            twin, live_input = twins[idx]
+            twin_rows.append((msg, twin, live_input, slots))
+            has_live = isinstance(live_input, list)
+            slots += sum(
+                1
+                for p in twin.get("parts") or ()
+                if isinstance(p, dict)
+                and (
+                    p.get("type") in _IMAGE_PART_TYPES
+                    or (p.get("type") == "image_ref" and (has_live or not p.get("ephemeral")))
+                )
+            )
             continue
         content = msg.get("content")
         if isinstance(content, list):
@@ -119,24 +143,96 @@ def replay_recent_images(api_messages: list[dict[str, Any]], keep: int) -> int:
             continue
         rows.append((msg, parts, slots))
         slots += sum(1 for kind, _ in parts if kind == "image")
-    frontier = replay_frontier(slots, keep)
+    frontier = replay_frontier(slots, keep) if keep > 0 else slots
     attached = 0
-    for msg, parts, slot in rows:
+    for msg, twin, live_input, slot in twin_rows:
+        has_live = isinstance(live_input, list)
+        live_images = [
+            p for p in (live_input or ()) if isinstance(p, dict) and p.get("type") in _IMAGE_PART_TYPES
+        ]
         rebuilt: list[dict[str, Any]] = []
+        urls = 0
+        img_ord = 0
+        for part in twin.get("parts") or ():
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "text":
+                rebuilt.append({"type": "text", "text": str(part.get("text") or "")})
+                continue
+            if ptype == "image_ref":
+                detail = part.get("detail")
+                marker = f"[screenshot detail={detail}]" if detail in ("low", "high", "auto") else "[screenshot]"
+                ephemeral = bool(part.get("ephemeral"))
+                counts_slot = has_live or not ephemeral
+                in_window = has_live or (keep > 0 and counts_slot and slot >= frontier)
+                if counts_slot:
+                    slot += 1
+                live_fallback = live_images[img_ord] if img_ord < len(live_images) else None
+                img_ord += 1
+                if in_window:
+                    url = None
+                    for candidate in (part.get("wire_path"), part.get("wire_ref")):
+                        if isinstance(candidate, str) and candidate:
+                            url = _retained_data_url(candidate)
+                            if url:
+                                break
+                    if url:
+                        rebuilt.append(
+                            {"type": "image_url", "image_url": {"url": url, **({"detail": detail} if detail else {})}}
+                        )
+                        urls += 1
+                    elif live_fallback is not None:
+                        rebuilt.append(dict(live_fallback))
+                        urls += 1
+                    else:
+                        for candidate in (part.get("path"), part.get("ref")):
+                            if isinstance(candidate, str) and candidate:
+                                url = _retained_data_url(candidate)
+                                if url:
+                                    break
+                        if url:
+                            rebuilt.append(
+                                {"type": "image_url", "image_url": {"url": url, **({"detail": detail} if detail else {})}}
+                            )
+                            urls += 1
+                        else:
+                            rebuilt.append({"type": "text", "text": marker})
+                else:
+                    rebuilt.append({"type": "text", "text": marker})
+                continue
+            if ptype in _IMAGE_PART_TYPES:
+                in_window = has_live or (keep > 0 and slot >= frontier)
+                slot += 1
+                img_ord += 1
+                if in_window:
+                    rebuilt.append(dict(part))
+                    urls += 1
+                else:
+                    rebuilt.append({"type": "text", "text": "[screenshot]"})
+                continue
+            rebuilt.append(dict(part))
+        if urls:
+            msg["content"] = rebuilt
+            attached += urls
+    if keep <= 0:
+        return attached
+    for msg, parts, slot in rows:
+        rebuilt_legacy: list[dict[str, Any]] = []
         urls = 0
         for kind, value in parts:
             if kind == "text":
-                rebuilt.append({"type": "text", "text": value})
+                rebuilt_legacy.append({"type": "text", "text": value})
                 continue
             url = _retained_data_url(value[0]) if slot >= frontier else None
             slot += 1
             if url:
-                rebuilt.append({"type": "image_url", "image_url": {"url": url, **({"detail": value[1]} if value[1] else {})}})
+                rebuilt_legacy.append({"type": "image_url", "image_url": {"url": url, **({"detail": value[1]} if value[1] else {})}})
                 urls += 1
             else:
-                rebuilt.append({"type": "text", "text": value[2]})
+                rebuilt_legacy.append({"type": "text", "text": value[2]})
         if urls:
-            msg["content"] = rebuilt
+            msg["content"] = rebuilt_legacy
             attached += urls
     return attached
 
@@ -161,12 +257,19 @@ def _turn_replay_window(agent: Any) -> int:
     return keep
 
 
-def replay_for_agent(agent: Any, api_messages: list[dict[str, Any]]) -> None:
+def replay_for_agent(
+    agent: Any,
+    api_messages: list[dict[str, Any]],
+    *,
+    twins: Optional[dict[int, tuple[dict[str, Any], Optional[list[dict[str, Any]]]]]] = None,
+) -> None:
     """``build_api_messages`` hook: replay only when this turn's model takes images natively."""
-    if not any(m.get("role") == "user" and isinstance(m.get("content"), str)
+    if not twins and not any(m.get("role") == "user" and isinstance(m.get("content"), str)
                and "[screenshot" in m["content"] for m in api_messages):
         return
-    if (keep := _turn_replay_window(agent)) <= 0:
+    keep = _turn_replay_window(agent)
+    has_live_twins = bool(twins and any(isinstance(live, list) for _, live in twins.values()))
+    if keep <= 0 and not has_live_twins:
         return
-    if attached := replay_recent_images(api_messages, keep):
+    if attached := replay_recent_images(api_messages, keep, twins=twins):
         logger.info("image_replay: re-attached %d earlier image(s) to the request", attached)

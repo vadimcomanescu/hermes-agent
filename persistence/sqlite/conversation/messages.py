@@ -70,7 +70,7 @@ _REWIND_REFUSALS: dict[
 
 # ``NewMessage`` fields that travel under their own name when set.
 _MESSAGE_OPTIONALS = (
-    "tool_name", "tool_call_id", "display_kind", "api_content", "platform_message_id", "effect_disposition",
+    "tool_name", "tool_call_id", "display_kind", "api_content", "api_parts", "platform_message_id", "effect_disposition",
     "finish_reason", "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items",
     "codex_message_items",    "token_count", "message_uid",
 )
@@ -204,6 +204,7 @@ def _transcript_row(row: Mapping[str, Any]) -> TranscriptRow:
         observed=bool(row.get("observed")),
         compressed_summary=row.get("_compressed_summary") is True,
         api_content=row.get("api_content"),
+        api_parts=row.get("api_parts"),
         display_kind=row.get("display_kind"),
         display_metadata=row.get("display_metadata"),
         message_uid=row.get("message_uid"),
@@ -236,6 +237,7 @@ def _message_record(row: Mapping[str, Any]) -> MessageRecord:
         tool_call_id=row.get("tool_call_id"), display_kind=row.get("display_kind"),
         compressed_summary=bool(row.get("_compressed_summary")),
         visibility=_visibility(row.get("active"), row.get("compacted")), api_content=row.get("api_content"),
+        api_parts=row.get("api_parts"),
         display_metadata=metadata, platform_message_id=row.get("platform_message_id"),
         observed=bool(row.get("observed")), effect_disposition=row.get("effect_disposition"),
         finish_reason=row.get("finish_reason"), reasoning=row.get("reasoning"),
@@ -323,7 +325,8 @@ class SQLiteMessageRepository:
                 timestamp=message.timestamp, api_content=message.api_content, display_kind=message.display_kind,
                 display_metadata=msg.get("display_metadata"),
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
-                message_uid=message.message_uid))
+                message_uid=message.message_uid,
+                api_parts=message.api_parts))
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None,
@@ -470,16 +473,17 @@ class SQLiteMessageRepository:
                 session_id, role=role, content=content, display_kind=display_kind,
                 display_metadata=None if display_metadata is None else dict(display_metadata))
 
-    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str) -> bool:
+    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str,
+                                    api_parts: Optional[str] = None) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            return bool(set_latest_user_api_content(holder, session_id, content, api_content))
+            return bool(set_latest_user_api_content(holder, session_id, content, api_content, api_parts=api_parts))
 
     def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue,
-                                api_content: str) -> bool:
+                                api_content: str, api_parts: Optional[str] = None) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            return bool(set_message_api_content(holder, session_id, message_id, content, api_content))
+            return bool(set_message_api_content(holder, session_id, message_id, content, api_content, api_parts=api_parts))
 
     def record_compression_cooldown(self, session_id: SessionId, until: float, error: Optional[str] = None) -> None:
         holder = self._store.holder()

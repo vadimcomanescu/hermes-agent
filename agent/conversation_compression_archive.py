@@ -86,6 +86,10 @@ def commit_compaction(
     storage interface handle *persistence*, which stamps each dict with the row state the commit gave it as
     the store's own writer does, else the method of *session_db*, a client of the file's owner. Held dicts
     become held records; a ``None`` ``covered_ids`` keeps the watermark path."""
+    from session_rules.user_rows import normalize_user_row_in_place
+    for m in compacted_messages:
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), list):
+            normalize_user_row_in_place(m, materialize_missing=True)
     if persistence is None:
         session_db.archive_and_compact(session_id, compacted_messages, **kwargs)
         return

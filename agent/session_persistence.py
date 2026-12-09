@@ -183,12 +183,22 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     content = msg.get("content")
     # api_content sidecar: exact bytes sent to the API when they differ from clean content (replay parity).
     api_content = msg.get("api_content") if isinstance(msg.get("api_content"), str) else None
+    api_parts = msg.get("api_parts") if isinstance(msg.get("api_parts"), str) else None
+    display_metadata = msg.get("display_metadata")
     timestamp = msg.get("timestamp")
     if is_current_turn_user and role == "user":
-        content, api_content = durable_user_row_content(agent, msg, content, api_content)
+        override = getattr(agent, "_persist_user_message_override", None)
+        if isinstance(content, list) or isinstance(msg.get("_turn_input"), list) or api_parts is not None:
+            from session_rules.user_rows import durable_user_row
+            content, api_content, api_parts, display_metadata = durable_user_row(msg, override=override)
+        else:
+            content, api_content = durable_user_row_content(agent, msg, content, api_content)
         ov_timestamp = getattr(agent, "_persist_user_message_timestamp", None)
         timestamp = timestamp if ov_timestamp is None else ov_timestamp
-    if api_content == content:
+    elif role == "user" and (isinstance(content, list) or isinstance(msg.get("_turn_input"), list)):
+        from session_rules.user_rows import durable_user_row
+        content, api_content, api_parts, display_metadata = durable_user_row(msg)
+    if api_content == content and api_parts is None:
         api_content = None
     # get_messages_as_conversation replays rows through sanitize_context().strip(); capture the sent bytes
     # when they would differ (compared in wire form).
@@ -207,7 +217,8 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
         **{k: msg.get(k) for k in _ROW_REASONING_KEYS},
         "_compressed_summary": bool(msg.get(COMPRESSED_SUMMARY_METADATA_KEY)),
         "timestamp": timestamp, "api_content": api_content,
-        "display_kind": _summary_display_kind(msg), "display_metadata": msg.get("display_metadata"),
+        "api_parts": api_parts,
+        "display_kind": _summary_display_kind(msg), "display_metadata": display_metadata,
         # Load-bearing for restart drain-window recovery dedup.
         "platform_message_id": msg.get("platform_message_id") or msg.get("message_id"),
         "observed": bool(msg.get("observed")),
@@ -338,6 +349,7 @@ def _new_message(row: dict[str, Any]) -> NewMessage:
         role=row["role"], content=row["content"], timestamp=row["timestamp"], tool_calls=tuple(row["tool_calls"] or ()),
         tool_name=row["tool_name"], tool_call_id=row["tool_call_id"], display_kind=row["display_kind"],
         compressed_summary=row["_compressed_summary"], api_content=row["api_content"],
+        api_parts=row.get("api_parts"),
         display_metadata=row["display_metadata"], platform_message_id=row["platform_message_id"],
         observed=row["observed"], effect_disposition=row["effect_disposition"], finish_reason=row["finish_reason"],
         **{key: row[key] for key in _ROW_REASONING_KEYS}, repair_target=row.get("_row_id"),
@@ -504,7 +516,21 @@ class SessionPersistenceMixin:
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
             return
         if _override_replaces_content(msg, msg.get("content"), override):
-            msg["content"] = _content_with_turn_override(msg, msg.get("content"), override)
+            replaced = _content_with_turn_override(msg, msg.get("content"), override)
+            if isinstance(replaced, list):
+                from session_rules.user_rows import TURN_INPUT_FIELD, durable_user_row
+
+                clean_c, api_c, api_p, meta = durable_user_row(msg, override=replaced)
+                msg["content"] = clean_c
+                if api_c is not None:
+                    msg["api_content"] = api_c
+                if api_p is not None:
+                    msg["api_parts"] = api_p
+                if meta is not None:
+                    msg["display_metadata"] = meta
+                msg.pop(TURN_INPUT_FIELD, None)
+            else:
+                msg["content"] = replaced
         if timestamp is not None:
             msg["timestamp"] = timestamp
         if platform_id is not None:  # load-bearing for restart drain-window recovery dedup (has_platform_message_id)

@@ -224,7 +224,8 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
         _str_or_none(msg.get("api_content")), _str_or_none(msg.get("display_kind")),
         display_metadata, _display_identity(_display_dedupe_key(holder, identity_row)),
         message_uid_or_none(msg), _absorbed_uids_json(msg),
-        _tool_call_uids_json(msg), _tool_call_uid_or_none(msg))
+        _tool_call_uids_json(msg), _tool_call_uid_or_none(msg),
+        _str_or_none(msg.get("api_parts")))
 
 
 def _stamp_tool_call_uids(msg: dict[str, Any], tool_calls: Any, batch_index: dict[str, str]) -> None:
@@ -290,6 +291,8 @@ def _decoded_repair_row(holder: StoreHolder, row) -> dict[str, Any]:
     _restore_identity_columns(row, msg)
     if row["api_content"] is not None:
         msg["api_content"] = row["api_content"]
+    if "api_parts" in row.keys() and row["api_parts"] is not None:
+        msg["api_parts"] = row["api_parts"]
     if row["display_kind"] is not None:
         msg["display_kind"] = row["display_kind"]
     if row["display_metadata"] is not None:
@@ -330,7 +333,8 @@ def append_message(
     api_content: Optional[str] = None, display_kind: Optional[str] = None,
     display_metadata: Optional[dict[str, Any]] = None, compression_lock_holder: Optional[str] = None,
     turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0,
-    message_uid: Optional[str] = None) -> int:
+    message_uid: Optional[str] = None,
+    api_parts: Optional[str] = None) -> int:
     """Append one message; returns the row id and bumps the session counters. ``platform_message_id``:
     the platform's own id. ``api_content``: byte-fidelity sidecar, the exact string sent to the API when
     it differed from ``content``, stored as sent except lone surrogates. ``message_uid``: the id a caller
@@ -1011,7 +1015,7 @@ def set_user_message_content(holder: StoreHolder, session_id: str, row_id: int, 
             "UPDATE messages SET content = ? WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
             (_encode_content(content), row_id, session_id))
     return holder._write_rowcount(
-        f"UPDATE messages SET content = ?, api_content = NULL, display_metadata = {_MERGE_DISPLAY_META} "
+        f"UPDATE messages SET content = ?, api_content = NULL, api_parts = NULL, display_metadata = {_MERGE_DISPLAY_META} "
         "WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
         (_encode_content(content), _encode_display_metadata(display_metadata), row_id, session_id))
 
@@ -1609,7 +1613,7 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         # The durable identity is part of the message, like ``timestamp``: restored on EVERY projection
         # (ACP, gateway, CLI, TUI, compression adoption), never opt-in like ``_row_id``.
         _restore_identity_columns(row, msg)
-        msg.update((col, row[col]) for col in ("api_content", "display_kind") if row[col])
+        msg.update((col, row[col]) for col in ("api_content", "api_parts", "display_kind") if col in row.keys() and row[col])
         if row["display_metadata"] and (decoded := _decode_display_metadata(row["display_metadata"])) is not None:
             msg["display_metadata"] = decoded
             lift_data_use(msg)

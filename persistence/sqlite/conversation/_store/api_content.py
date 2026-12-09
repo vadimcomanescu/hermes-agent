@@ -2,12 +2,14 @@
 
 
 from __future__ import annotations
-from typing import Any
+from typing import Any, Optional
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.messages import _encode_content
 
 
-def set_latest_user_api_content(holder: StoreHolder, session_id: str, content: Any, api_content: str) -> int:
+def set_latest_user_api_content(
+    holder: StoreHolder, session_id: str, content: Any, api_content: str, api_parts: Optional[str] = None
+) -> int:
     """Backfill the ``api_content`` sidecar onto the newest ACTIVE user row (0/1 rows). Preflight compaction
     inserts that row BEFORE the sidecar exists and the later persist identity-skips compacted dicts;
     without this a reload reopens the prompt-cache divergence. ``content`` match guards a racing rewrite.
@@ -26,14 +28,16 @@ def set_latest_user_api_content(holder: StoreHolder, session_id: str, content: A
     """
     from persistence.sqlite.conversation._store.messages_sql import _scrub_surrogates
     return holder._write_rowcount(
-        "UPDATE messages SET api_content = ? WHERE id = (SELECT id FROM messages "
+        "UPDATE messages SET api_content = ?, api_parts = ? WHERE id = (SELECT id FROM messages "
         "WHERE session_id = ? AND role = 'user' AND active = 1 ORDER BY id DESC LIMIT 1"
         ") AND content IS ?",
-        (_scrub_surrogates(api_content), session_id, _encode_content(content)))
+        (_scrub_surrogates(api_content), _scrub_surrogates(api_parts) if isinstance(api_parts, str) else None,
+         session_id, _encode_content(content)))
 
 
 def set_message_api_content(
-    holder: StoreHolder, session_id: str, row_id: int, content: Any, api_content: str
+    holder: StoreHolder, session_id: str, row_id: int, content: Any, api_content: str,
+    api_parts: Optional[str] = None,
 ) -> int:
     """Backfill the ``api_content`` sidecar onto ONE known durable row.
 
@@ -56,6 +60,7 @@ def set_message_api_content(
     if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
         return 0
     return holder._write_rowcount(
-        "UPDATE messages SET api_content = ? WHERE id = ? AND session_id = ? "
+        "UPDATE messages SET api_content = ?, api_parts = ? WHERE id = ? AND session_id = ? "
         "AND role = 'user' AND active = 1 AND content IS ?",
-        (_scrub_surrogates(api_content), row_id, session_id, _encode_content(content)))
+        (_scrub_surrogates(api_content), _scrub_surrogates(api_parts) if isinstance(api_parts, str) else None,
+         row_id, session_id, _encode_content(content)))

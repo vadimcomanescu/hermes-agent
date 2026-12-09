@@ -62,12 +62,23 @@ def _history_mentions(conn, references, after_id=0):
     prefixes = sorted({reference['sha256'] for reference in references})
     # The digests are ONE bound JSON array, never one ``instr`` term each: the statement's size
     # must not grow with the candidate count (SQLite's expression-depth limit fails at ~1000 terms).
-    query = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT content FROM messages '
-             'WHERE EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))' + (' AND id>?' if after_id else ''))
+    query = (
+        'WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) '
+        'SELECT content, api_content, api_parts, display_metadata FROM messages '
+        'WHERE EXISTS (SELECT 1 FROM digests WHERE '
+        'instr(COALESCE(content, ""), digests.value) '
+        'OR instr(COALESCE(api_content, ""), digests.value) '
+        'OR instr(COALESCE(api_parts, ""), digests.value) '
+        'OR instr(COALESCE(display_metadata, ""), digests.value))'
+        + (' AND id>?' if after_id else '')
+    )
     mentioned = set()
-    for (content,) in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
-        text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
-        mentioned.update(raw for needle, raw in needles.items() if needle in text)
+    for cols in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
+        for cell in cols:
+            if cell is None:
+                continue
+            text = cell.decode('utf-8', 'replace') if isinstance(cell, bytes) else str(cell)
+            mentioned.update(raw for needle, raw in needles.items() if needle in text)
     return mentioned
 
 

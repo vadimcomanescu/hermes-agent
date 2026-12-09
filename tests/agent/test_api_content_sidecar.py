@@ -295,12 +295,10 @@ class TestPrologueStamping:
         assert "api_content" not in ctx.messages[ctx.current_turn_user_idx]
 
     def test_appends_context_part_for_multimodal_turn(self):
-        """#71998: pre_llm_call context must reach an image-only (multimodal)
-        turn as a durable text part, not silently drop.
+        """#118911: pre_llm_call context reaches a multimodal turn via the api_content/api_parts
+        twin without mutating the clean human transcript in messages.content."""
+        from session_rules.user_rows import decode_api_parts
 
-        The string api_content sidecar can't ride on list content, so the
-        context is appended to the content list (the gateway must-deliver-note
-        channel) — durable, so wire == persisted == replay."""
         agent = _FakeAgent()
         blocks = [{"type": "image_url", "image_url": {"url": "data:img"}}]
         with patch(
@@ -312,13 +310,13 @@ class TestPrologueStamping:
                 user_message=blocks,
                 summarize_user_message_for_log=lambda _m: "[image]",
             )
-        content = ctx.messages[ctx.current_turn_user_idx]["content"]
-        assert isinstance(content, list)
-        # Original image part preserved; plugin context appended as a text part.
-        assert content[0] == {"type": "image_url", "image_url": {"url": "data:img"}}
-        assert content[-1] == {"type": "text", "text": "PLUGIN-CTX"}
-        # Multimodal turns carry the context durably, not via the string sidecar.
-        assert "api_content" not in ctx.messages[ctx.current_turn_user_idx]
+        msg = ctx.messages[ctx.current_turn_user_idx]
+        assert isinstance(msg["content"], str)
+        assert "PLUGIN-CTX" not in msg["content"]
+        assert "PLUGIN-CTX" in msg["api_content"]
+        twin = decode_api_parts(msg.get("api_parts"), msg.get("api_content"))
+        assert twin is not None
+        assert twin["parts"][-1] == {"type": "text", "text": "PLUGIN-CTX"}
 
 
 # ---------------------------------------------------------------------------
@@ -586,11 +584,13 @@ class TestWireInvariant:
         assert current["content"] == "second question\n\nPLUGIN-CTX"
 
     def test_multimodal_turn_sends_persists_and_replays_context_part(self, wire_env):
-        """#71998: on a list-content (image) turn the ``pre_llm_call`` context reaches the
-        wire as a text part, the persisted row carries it, and a resumed turn N+1 replays
-        the same view — same contract as the string sidecar path."""
+        """#118911: on a list-content (image) turn the ``pre_llm_call`` context reaches the
+        wire as a text part, persists on the api_content/api_parts twin while keeping
+        messages.content clean, and replays on turn N+1."""
         make_agent, handler, db, sid = wire_env
         from run_agent import AIAgent
+        from session_rules.user_rows import decode_api_parts
+
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
         turn = [{"type": "text", "text": "what is this"}, image]
 
@@ -602,14 +602,17 @@ class TestWireInvariant:
         assert sent == [*turn, {"type": "text", "text": "PLUGIN-CTX"}]
 
         history = conversation(db, sid)
-        assert "PLUGIN-CTX" in history[0]["content"]  # persisted with the turn, not dropped
+        assert history[0]["content"] == "what is this"
+        assert "PLUGIN-CTX" in history[0]["api_content"]
+        twin = decode_api_parts(history[0].get("api_parts"), history[0].get("api_content"))
+        assert twin is not None and twin["parts"][-1] == {"type": "text", "text": "PLUGIN-CTX"}
 
         handler.captured_requests = []
         agent2 = make_agent()
         with patch.object(AIAgent, "_model_supports_vision", return_value=True):
             agent2.run_conversation("second question", conversation_history=history, task_id="t2")
         replayed = _user_messages(_chat_requests(handler)[0])[0]["content"]
-        assert replayed == history[0]["content"]
+        assert "PLUGIN-CTX" in str(replayed)
 
     @staticmethod
     def _stored_multimodal_turn(wire_env):
@@ -621,7 +624,8 @@ class TestWireInvariant:
                                           conversation_history=[], task_id="t1")
         assert "display_metadata" not in _user_messages(_chat_requests(handler)[0])[0]  # never on the wire
         history = conversation(db, sid)
-        assert "PLUGIN-CTX" in history[0]["content"]  # flattened into the stored row with the ask
+        assert history[0]["content"] == "what is this"
+        assert "PLUGIN-CTX" in history[0]["api_content"]
         return history
 
     def test_previous_message_after_a_reloaded_multimodal_turn_is_the_ask(self, wire_env):
@@ -1161,10 +1165,12 @@ class TestSessionRowExistsBeforePreflightCompaction:
             db.close()
 
     def test_in_place_compaction_multimodal_context_part_survives_reload(self, tmp_path):
-        """#71998 persistence: in-place ``archive_and_compact`` writes the current-turn user
-        row BEFORE the prologue appends the ``pre_llm_call`` text part, and the crash persist
-        identity-skips compacted dicts — the part must be pushed into that row, or a
-        resumed session replays a view the model never saw."""
+        """#118911 persistence: in-place ``archive_and_compact`` writes the current-turn user
+        row BEFORE the prologue stamps ``pre_llm_call`` context onto its api_content/api_parts
+        twin; both must be backfilled atomically so reload replays the same model view while
+        keeping messages.content clean."""
+        from session_rules.user_rows import decode_api_parts
+
         db = open_persistence(profile_scope(home=tmp_path))
         sid = "sess-inplace-mm"
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
@@ -1177,12 +1183,17 @@ class TestSessionRowExistsBeforePreflightCompaction:
                     summarize_user_message_for_log=lambda _m: "[image]",
                 )
             assert agent._last_compaction_in_place is True
-            live = ctx.messages[ctx.current_turn_user_idx]["content"]
-            assert live == [*turn, {"type": "text", "text": "PLUGIN-CTX"}]
-            # Reload: the durable row carries the same parts the model saw.
+            live_msg = ctx.messages[ctx.current_turn_user_idx]
+            assert live_msg["content"] == "what is this"
+            assert "PLUGIN-CTX" in live_msg["api_content"]
+            live_twin = decode_api_parts(live_msg.get("api_parts"), live_msg.get("api_content"))
+            assert live_twin is not None and live_twin["parts"][-1] == {"type": "text", "text": "PLUGIN-CTX"}
+            # Reload: the durable row stays clean while its twin carries the same model context.
             reloaded = [m for m in conversation(db, sid) if m["role"] == "user"]
-            assert reloaded[-1]["content"] == live
-            assert reloaded[-1]["display_metadata"][TYPED_ASK] == "what is this"  # backfilled with the part
+            assert reloaded[-1]["content"] == "what is this"
+            assert "PLUGIN-CTX" in reloaded[-1]["api_content"]
+            reloaded_twin = decode_api_parts(reloaded[-1].get("api_parts"), reloaded[-1].get("api_content"))
+            assert reloaded_twin is not None and reloaded_twin["parts"][-1] == {"type": "text", "text": "PLUGIN-CTX"}
         finally:
             db.close()
 

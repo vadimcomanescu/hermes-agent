@@ -156,14 +156,18 @@ def worker_billing_route(holder, conn, session_id, payload):
 
 
 def worker_api_content(holder, conn, session_id, payload):
-    if set(payload) != {'content', 'api_content'} or not isinstance(payload['api_content'], str):
+    if set(payload) - {'api_parts'} != {'content', 'api_content'} or not isinstance(payload['api_content'], str):
+        raise AuthorityRefusal('invalid_params')
+    api_parts = payload.get('api_parts')
+    if api_parts is not None and not isinstance(api_parts, str):
         raise AuthorityRefusal('invalid_params')
     from ..conversation._store.messages import _encode_content
     from ..conversation._store.messages_sql import _scrub_surrogates
     value = conn.execute(
-        "UPDATE messages SET api_content=? WHERE id=(SELECT id FROM messages WHERE session_id=? "
+        "UPDATE messages SET api_content=?, api_parts=? WHERE id=(SELECT id FROM messages WHERE session_id=? "
         "AND role='user' AND active=1 ORDER BY id DESC LIMIT 1) AND content IS ?",
-        (_scrub_surrogates(payload['api_content']), session_id, _encode_content(payload['content']))).rowcount
+        (_scrub_surrogates(payload['api_content']), _scrub_surrogates(api_parts) if api_parts is not None else None,
+         session_id, _encode_content(payload['content']))).rowcount
     return {'value': value}
 
 
@@ -176,14 +180,17 @@ def _row_id(payload):
 
 def worker_message_api_content(holder, conn, session_id, payload):
     """Row-addressed sidecar backfill, same guards as the store's ``set_message_api_content``."""
-    if set(payload) != {'row_id', 'content', 'api_content'} or not isinstance(payload['api_content'], str):
+    if set(payload) - {'api_parts'} != {'row_id', 'content', 'api_content'} or not isinstance(payload['api_content'], str):
+        raise AuthorityRefusal('invalid_params')
+    api_parts = payload.get('api_parts')
+    if api_parts is not None and not isinstance(api_parts, str):
         raise AuthorityRefusal('invalid_params')
     from ..conversation._store.messages import _encode_content
     from ..conversation._store.messages_sql import _scrub_surrogates
     return {'value': conn.execute(
-        "UPDATE messages SET api_content=? WHERE id=? AND session_id=? AND role='user' AND active=1 AND content IS ?",
-        (_scrub_surrogates(payload['api_content']), _row_id(payload), session_id,
-         _encode_content(payload['content']))).rowcount}
+        "UPDATE messages SET api_content=?, api_parts=? WHERE id=? AND session_id=? AND role='user' AND active=1 AND content IS ?",
+        (_scrub_surrogates(payload['api_content']), _scrub_surrogates(api_parts) if api_parts is not None else None,
+         _row_id(payload), session_id, _encode_content(payload['content']))).rowcount}
 
 
 def worker_user_content(holder, conn, session_id, payload):
@@ -196,7 +203,7 @@ def worker_user_content(holder, conn, session_id, payload):
             "UPDATE messages SET content=? WHERE id=? AND session_id=? AND role='user' AND active=1",
             (_encode_content(payload['content']), _row_id(payload), session_id)).rowcount}
     return {'value': conn.execute(
-        f"UPDATE messages SET content=?, api_content=NULL, display_metadata={_MERGE_DISPLAY_META} "
+        f"UPDATE messages SET content=?, api_content=NULL, api_parts=NULL, display_metadata={_MERGE_DISPLAY_META} "
         "WHERE id=? AND session_id=? AND role='user' AND active=1",
         (_encode_content(payload['content']), _encode_display_metadata(payload['display_metadata']),
          _row_id(payload), session_id)).rowcount}

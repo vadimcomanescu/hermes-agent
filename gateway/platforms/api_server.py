@@ -323,6 +323,12 @@ def _project_client_message(message: dict[str, Any]) -> dict[str, Any]:
         projected = {k: v for k, v in message.items() if k not in _COMPACTION_INTERNAL_FIELDS}
         projected["content"] = ""
         projected["display_kind"] = "hidden"
+    elif projected.get("role") == "user" and projected.get("display_kind") != "hidden":
+        from session_rules.user_view import render_user_turn_for_display, user_turn_view
+        view = user_turn_view(projected)
+        if view is not None and (view.attachments or view.legacy):
+            projected = dict(projected)
+            projected["content"] = render_user_turn_for_display(view, inline_images=False)
     return projected
 
 

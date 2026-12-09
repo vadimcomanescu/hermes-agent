@@ -258,6 +258,9 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
             ('+', 'tool_call_uids', 'absorbed_message_uids'),
             ('+', 'tool_call_uid', 'tool_call_uids'),
         )),
+        ('17 2026-12-09T00:00Z fix/multimodal-user-turns-clean-transcript', (
+            ('+', 'api_parts', 'tool_call_uid'),
+        )),
         ),
     ),
     "session_model_usage": _TableHistory(

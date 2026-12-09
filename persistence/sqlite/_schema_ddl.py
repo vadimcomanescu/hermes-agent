@@ -288,7 +288,8 @@ CREATE TABLE IF NOT EXISTS messages (
     message_uid TEXT,
     absorbed_message_uids TEXT,
     tool_call_uids TEXT,
-    tool_call_uid TEXT
+    tool_call_uid TEXT,
+    api_parts TEXT
 );
 
 CREATE TABLE IF NOT EXISTS session_model_usage (
@@ -609,6 +610,12 @@ BEGIN
     -- A reaction, a display rewrite or checkpoint pruning: a transcript poller's cursor
     -- (transcript_cursor_state) keys on these too. Its own name, so an older build's open, which
     -- recreates the trigger above with that build's column list, leaves this one in place.
+    UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;
+END;
+DROP TRIGGER IF EXISTS messages_api_parts_revision_update;
+CREATE TRIGGER IF NOT EXISTS messages_api_parts_revision_update
+AFTER UPDATE OF api_parts ON messages
+BEGIN
     UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;
 END;
 CREATE INDEX IF NOT EXISTS idx_messages_session_active

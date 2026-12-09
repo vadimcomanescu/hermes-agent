@@ -1788,6 +1788,8 @@ def _direct_messages_for_pre_compress_memory(messages: Any) -> list[dict[str, An
             if not has_prose:
                 continue
             message = {k: v for k, v in message.items() if k != "tool_calls"}
+        from session_rules.user_rows import sanitize_user_row_for_memory
+        message = sanitize_user_row_for_memory(message)
         direct_messages.append(message)
     return direct_messages
 
@@ -3191,6 +3193,10 @@ def _publish_rotated_compaction(
         watermark=(lease.watermark if _foreign_tail_ceiling is not None else None),
         watermark_ceiling=_foreign_tail_ceiling,
     )
+    from session_rules.user_rows import normalize_user_row_in_place
+    for m in compressed:
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), list):
+            normalize_user_row_in_place(m, materialize_missing=True)
     if store is not None:
         from persistence.conversation.lineage import CompressionChild
         from persistence.conversation.messages import NewMessage, ReplaceResult, stamp_live

@@ -140,27 +140,24 @@ def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
 
 def _without_provider_invisible_display_data(messages: Any) -> Any:
     """Copies of transcript rows without display-only text that must stay on the host."""
-    from agent.message_metadata import without_withheld_prompts
+    from session_rules.user_rows import sanitize_user_row_for_memory
 
-    rows = without_withheld_prompts(messages)
-    if not isinstance(rows, list):
-        return rows
-    return [
-        {
-            **row,
-            "display_metadata": {
-                key: value
-                for key, value in row["display_metadata"].items()
-                if key not in {"display_text", "plugin_card"}
-            },
-        }
-        if (
-            isinstance(row, dict)
-            and isinstance(row.get("display_metadata"), dict)
-        )
-        else row
-        for row in rows
-    ]
+    if not isinstance(messages, list):
+        return messages
+    out = []
+    for row in messages:
+        row = sanitize_user_row_for_memory(row)
+        if isinstance(row, dict) and isinstance(row.get("display_metadata"), dict):
+            row = {
+                **row,
+                "display_metadata": {
+                    key: value
+                    for key, value in row["display_metadata"].items()
+                    if key not in {"display_text", "plugin_card"}
+                },
+            }
+        out.append(row)
+    return out
 
 
 def _redact_messages_for_egress(messages: Optional[list[Any]]) -> Optional[list[Any]]:
@@ -504,8 +501,9 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn"):
             return
+        safe_messages = _without_provider_invisible_display_data(messages) if messages is not None else None
         clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
-            clean_user_content, assistant_content, messages)
+            clean_user_content, assistant_content, safe_messages)
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author}
 
         def _sync(provider: MemoryProvider) -> None:

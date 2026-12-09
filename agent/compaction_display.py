@@ -68,6 +68,7 @@ def compaction_summary(message: Any) -> Optional[dict[str, Any]]:
             text = text[:start] + (text[end + 1:] if end >= 0 else "")
     # The footer's count, never one a quoted user message happens to spell out (the quotes are cut first).
     counts = _COMPACTED_COUNT.findall(sections.get(_LEAN_RECOVERY_HEADING, text))
+    from session_rules.user_view import strip_legacy_summary_fences
     text = "\n".join(line for line in text.splitlines() if line.strip() != _HISTORICAL_ONLY_LINE)
-    return {"summary": re.sub(r"\n{3,}", "\n\n", text).strip(),
+    return {"summary": strip_legacy_summary_fences(re.sub(r"\n{3,}", "\n\n", text)),
             "compacted_messages": int(counts[-1]) if counts else None}

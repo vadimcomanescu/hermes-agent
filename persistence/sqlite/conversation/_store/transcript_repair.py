@@ -23,14 +23,14 @@ _REPAIR_COLUMNS = tuple(c for c in _MESSAGE_WRITE_COLUMNS if c not in _NON_PAYLO
 
 
 _METADATA_COLUMNS = frozenset(
-    {"display_kind", "display_metadata", "api_content", "codex_reasoning_items", "platform_message_id"}
+    {"display_kind", "display_metadata", "api_content", "api_parts", "codex_reasoning_items", "platform_message_id"}
 )
 
 
 _OWNED_COLUMNS = tuple(c for c in _REPAIR_COLUMNS if c not in _METADATA_COLUMNS)
 
 
-_REPLAY_COLUMNS = _OWNED_COLUMNS + ("api_content", "codex_reasoning_items")
+_REPLAY_COLUMNS = _OWNED_COLUMNS + ("api_content", "api_parts", "codex_reasoning_items")
 
 
 REPLAY_SIDECARS = ("reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items", "codex_message_items")

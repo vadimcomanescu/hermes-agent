@@ -642,8 +642,10 @@ def _mirror_turn_to_memory(
         and (review_memory or review_skills)
     ):
         with suppress(Exception):
+            from session_rules.user_rows import sanitize_user_row_for_memory
             agent._spawn_background_review(
-                messages_snapshot=list(messages), review_memory=review_memory,
+                messages_snapshot=[sanitize_user_row_for_memory(m) for m in (messages or [])],
+                review_memory=review_memory,
                 review_skills=review_skills,
             )
 
@@ -675,6 +677,9 @@ def finalize_turn(
     from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON
 
     vetoed = _turn_exit_reason == PRE_LLM_BLOCK_EXIT_REASON  # a pre_llm_call block: no model call at all
+    for _m in messages or ():
+        if isinstance(_m, dict):
+            _m.pop("_turn_input", None)
 
     agent._empty_response_retry_hint = None
     final_response, _turn_exit_reason, preserved_verification_fallback, interrupted = _resolve_budget_fallback(

@@ -687,15 +687,15 @@ def _workdir_reraise_disk_full(exc: BaseException, log_msg: str) -> None:
 # Seed row fields copied from the parent transcript. display_kind/metadata: timeline markers ride as role=user;
 # dropping the tag re-plants them as bare user turns after a restart and corrupts the truncate ordinal address space.
 _WORKDIR_SEED_FIELDS = (
-    "content", "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items",
-    "codex_message_items", "display_kind", "display_metadata", "timestamp")
+    "content", "api_content", "api_parts", "reasoning", "reasoning_content", "reasoning_details",
+    "codex_reasoning_items", "codex_message_items", "display_kind", "display_metadata", "timestamp")
 
 
 # Message-dict keys a transcript write reads under the record field of the same name.
 _WORKDIR_MESSAGE_FIELDS = (
-    "content", "timestamp", "tool_name", "tool_call_id", "display_kind", "api_content", "effect_disposition",
-    "finish_reason", "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items",
-    "codex_message_items", "token_count", "message_uid", "display_metadata")
+    "content", "timestamp", "tool_name", "tool_call_id", "display_kind", "api_content", "api_parts",
+    "effect_disposition", "finish_reason", "reasoning", "reasoning_content", "reasoning_details",
+    "codex_reasoning_items", "codex_message_items", "token_count", "message_uid", "display_metadata")
 
 
 def _new_message(msg: dict):
@@ -853,6 +853,11 @@ def _adopt_submit_user_row(session: dict, agent, persist_user_message: Any, text
         return
     if staged["content"] != persist_user_message:
         from session_rules.turns import _durable_content
+        adopted_content = _durable_content(persist_user_message)
+        adopted_meta = None
+        if isinstance(persist_user_message, list):
+            from session_rules.user_rows import durable_user_row
+            adopted_content, _, _, adopted_meta = durable_user_row({"role": "user", "content": persist_user_message})
         with _session_db(session) as db, _persistence_for(db) as persistence:
             if persistence is None:
                 return
@@ -860,13 +865,20 @@ def _adopt_submit_user_row(session: dict, agent, persist_user_message: Any, text
                 # Address the row where it was actually WRITTEN (``_write_submit_user_row`` recorded it);
                 # a rotated-away ``session_key`` would miss that row's session_id and silently skip the
                 # rewrite, leaving the transcript replaying the raw keystrokes.
-                persistence.messages.set_user_message_content(
-                    _submit_row_owner_key(staged, session), staged["_row_id"],
-                    _durable_content(persist_user_message))
+                if adopted_meta is not None:
+                    persistence.messages.set_user_message_content(
+                        _submit_row_owner_key(staged, session), staged["_row_id"],
+                        adopted_content, display_metadata=adopted_meta)
+                else:
+                    persistence.messages.set_user_message_content(
+                        _submit_row_owner_key(staged, session), staged["_row_id"],
+                        adopted_content)
             except Exception:
                 logger.debug("submit-time user row update failed; the turn writes its own row", exc_info=True)
                 return
-        staged["content"] = persist_user_message
+        staged["content"] = adopted_content
+        if adopted_meta is not None:
+            staged["display_metadata"] = adopted_meta
     from agent.session_persistence import _persist_lock
     with _persist_lock(agent):
         agent._pending_cli_user_message = staged

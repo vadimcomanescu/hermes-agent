@@ -2428,6 +2428,10 @@ def _estimate_message_tokens_cached(msg: Any, image_cost: int) -> int:
     def _compute() -> tuple[int, int]:
         return _estimate_message_tokens_without_images(msg), _count_image_tokens(msg, 1)
     replay = codex_reasoning_replay_tokens(msg)  # stamp lives in display_metadata, outside the memo key
+    twin_images = 0
+    if isinstance(msg, dict) and msg.get("role") == "user" and msg.get("api_parts") and not isinstance(msg.get("content"), list):
+        from session_rules.user_rows import twin_image_count
+        twin_images = twin_image_count(msg)
     try:
         pins = MemoPins()
         # Persistence-only fields (identity, timestamps, display metadata) never reach the estimate: keep them
@@ -2437,12 +2441,12 @@ def _estimate_message_tokens_cached(msg: Any, image_cost: int) -> int:
         cached = lookup_message_tokens(key)
     except Exception:
         text, images = _compute()
-        return text + images * image_cost + replay
+        return text + (images + twin_images) * image_cost + replay
     if cached is not None:
-        return cached[1] + cached[2] * image_cost + replay
+        return cached[1] + (cached[2] + twin_images) * image_cost + replay
     text, images = _compute()
     remember_message_tokens(key, (pins, text, images))
-    return text + images * image_cost + replay
+    return text + (images + twin_images) * image_cost + replay
 
 
 def _count_parts(parts: Any, types: set) -> int:

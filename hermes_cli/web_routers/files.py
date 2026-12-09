@@ -483,7 +483,7 @@ def _chat_image_dir(home: Path) -> Path:
     return get_hermes_dir("cache/images", "image_cache", home=home)
 
 
-def _is_host_file(path: str, profile: Optional[str]) -> bool:
+def _is_host_file(path: str, profile: Optional[str], *, allow_native_inputs: bool = False) -> bool:
     """Whether *path* is a file the profile keeps on this host even when its workspace is an SSH
     machine, read back to be previewed and sent: a browser paste in its image cache, or a file the
     browser's picker staged in its uploads folder. Only a file directly in one of those two folders
@@ -503,11 +503,33 @@ def _is_host_file(path: str, profile: Optional[str]) -> bool:
     with _profile_scope(profile):
         home = get_hermes_home()
         cache = _chat_image_dir(home)
+        native_store = None
+        if allow_native_inputs:
+            from gateway.session_ingress_media import native_inputs_store
+            native_store = native_inputs_store()
     try:
         if target.parent == cache.resolve(strict=True):
             return True
     except (OSError, RuntimeError):
         pass
+    if allow_native_inputs and native_store is not None:
+        try:
+            raw_path = Path(path)
+            native_root = native_store.resolve(strict=True)
+            if (
+                not raw_path.is_symlink()
+                and not raw_path.parent.is_symlink()
+                and target.is_file()
+                and target.parent.parent == native_root
+                and len(target.parent.name) == 64
+                and all(ch in "0123456789abcdef" for ch in target.parent.name)
+            ):
+                import hashlib as _hashlib
+
+                if _hashlib.sha256(target.read_bytes()).hexdigest() == target.parent.name:
+                    return True
+        except (OSError, RuntimeError):
+            pass
     return is_staged_upload(home, target)
 
 
@@ -515,7 +537,13 @@ def _remote_fs_backend(path: str, profile: Optional[str]):
     """The SSH workspace reader for *path*, or None when this host owns it. The host's pastes and
     staged uploads are checked before the SSH machine is dialed, so they read back while that
     machine is down; every other path is the SSH machine's to answer (see ``_fs_backend``)."""
-    if _is_host_file(path, profile):
+    if _is_host_file(path, profile, allow_native_inputs=True):
+        return None
+    return _fs_backend(profile)
+
+
+def _remote_fs_backend_for_write(path: str, profile: Optional[str]):
+    if _is_host_file(path, profile, allow_native_inputs=False):
         return None
     return _fs_backend(profile)
 
@@ -1243,7 +1271,7 @@ async def fs_read_text(
     # A session's /workspace is its own sandbox, resolved as download resolves it.
     target = await _fs_download_path(path, profile, session_id, session=session)
     # The same staged-file exception read-data-url makes under a locked files root.
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
+    if not await asyncio.to_thread(_is_host_file, str(target), profile, allow_native_inputs=True):
         await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     # Off the loop: the credential-store check resolves every guard home's stores.
     target, st = await asyncio.to_thread(_fs_regular_file, target, profile_home)
@@ -1288,7 +1316,7 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
         raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
     session = await _fs_owned_session(payload.session_id, profile)
     # Save where read-text read: a staged paste or pick on this host, all else on the SSH machine.
-    backend = await asyncio.to_thread(_remote_fs_backend, payload.path, profile)
+    backend = await asyncio.to_thread(_remote_fs_backend_for_write, payload.path, profile)
     if backend is not None:
         # The SSH write replaces the lexical path (mv onto a link swaps the link), so judge that
         # path exactly as the adapter writes it: stripped, ``~`` and cwd expanded, ``..`` folded.
@@ -1490,7 +1518,7 @@ async def fs_read_data_url(
     target = await _fs_download_path(path, profile, session_id, session=session)
     # A browser paste or pick reads back to be sent wherever a locked files root sits: the server
     # wrote it into the profile's own image cache or staged uploads, outside the managed tree.
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
+    if not await asyncio.to_thread(_is_host_file, str(target), profile, allow_native_inputs=True):
         await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     target, st, stamp = await asyncio.to_thread(_fs_regular_file_with_stamp, target, _fs_profile_home(profile))
     if st.st_size > _FS_DATA_URL_MAX_BYTES:
@@ -1615,7 +1643,7 @@ async def fs_stat(
         )
     profile_home = _fs_profile_home(profile)
     target = await _fs_download_path(path, profile, session_id, session=session)
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
+    if not await asyncio.to_thread(_is_host_file, str(target), profile, allow_native_inputs=True):
         await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     target, st, stamp = await asyncio.to_thread(_fs_regular_file_with_stamp, target, profile_home)
     return JSONResponse(

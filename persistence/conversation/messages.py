@@ -215,6 +215,7 @@ class NewMessage:
     display_kind: Optional[str] = None
     compressed_summary: bool = False
     api_content: Optional[str] = None
+    api_parts: Optional[str] = None
     display_metadata: Optional[dict[str, JsonValue]] = None
     platform_message_id: Optional[str] = None
     observed: bool = False
@@ -261,6 +262,7 @@ class NewMessage:
             tool_calls=tuple(tool_calls) if isinstance(tool_calls, (list, tuple)) else (),
             tool_name=get("tool_name"), tool_call_id=get("tool_call_id"), display_kind=get("display_kind"),
             compressed_summary=bool(get("_compressed_summary")), api_content=get("api_content"),
+            api_parts=get("api_parts"),
             display_metadata=get("display_metadata"), platform_message_id=get("platform_message_id") or get("message_id") or None,
             observed=bool(get("observed")), effect_disposition=get("effect_disposition"), finish_reason=get("finish_reason"),
             reasoning=get("reasoning"), reasoning_content=get("reasoning_content"), reasoning_details=get("reasoning_details"),
@@ -526,6 +528,7 @@ class MessageRecord:
     compressed_summary: bool
     visibility: RowVisibility
     api_content: Optional[str] = None
+    api_parts: Optional[str] = None
     display_metadata: Optional[dict[str, JsonValue]] = None
     platform_message_id: Optional[str] = None
     observed: bool = False
@@ -610,6 +613,7 @@ _CONVERSATION_KEYS: tuple[tuple[str, str], ...] = (
     ("_tool_call_uids", "tool_call_uids"),
     ("_absorbed_message_uids", "absorbed_message_uids"),
     ("api_content", "api_content"),
+    ("api_parts", "api_parts"),
     ("display_kind", "display_kind"),
     ("display_metadata", "display_metadata"),
     ("data_use", "data_use"),
@@ -680,6 +684,7 @@ class ConversationMessage:
     tool_call_uid: Optional[str] = None
     absorbed_message_uids: tuple[str, ...] = ()
     api_content: Optional[str] = None
+    api_parts: Optional[str] = None
     display_kind: Optional[str] = None
     display_metadata: Optional[dict[str, JsonValue]] = None
     data_use: tuple[str, ...] = ()
@@ -1028,6 +1033,7 @@ _WIRE_ROW_KEYS = (
     "codex_reasoning_items", "codex_message_items", "platform_message_id", "observed", "active", "compacted",
     "api_content", "display_kind", "display_metadata", "message_uid", "absorbed_message_uids", "tool_call_uids",
     "tool_call_uid",
+    "api_parts",
 )
 
 
@@ -1059,6 +1065,7 @@ class TranscriptRow:
     observed: bool = False
     compressed_summary: bool = False
     api_content: Optional[str] = None
+    api_parts: Optional[str] = None
     display_kind: Optional[str] = None
     display_metadata: Optional[dict[str, JsonValue]] = None
     message_uid: Optional[str] = None
@@ -1239,11 +1246,11 @@ class MessageRepository(Protocol):
         """Stamp ``display_kind`` and replace ``display_metadata`` on the newest active row with this role and content; False when none matches or an argument is empty."""
         ...
 
-    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str) -> bool:
+    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str, api_parts: Optional[str] = None) -> bool:
         """Stamp ``api_content`` on the newest active ``user`` row when its content equals ``content``; False otherwise. Only safe when the caller knows that row is the message it sent; ``set_message_api_content`` addresses a row by id."""
         ...
 
-    def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: str) -> bool:
+    def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: str, api_parts: Optional[str] = None) -> bool:
         """Stamp ``api_content`` on one active ``user`` row of the session whose content equals ``content``; False otherwise."""
         ...
 

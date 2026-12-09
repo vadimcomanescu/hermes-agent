@@ -57,6 +57,11 @@ class CLIBacktrackMixin:
         history = self.conversation_history or []
         prompts = []
         for index in _user_turn_indices(history):
+            from session_rules.user_view import user_turn_view
+            uview = user_turn_view(history[index])
+            if uview is not None and (uview.legacy or uview.attachments):
+                prompts.append(uview.text)
+                continue
             view = user_originated_turn_view(history[index]) or {}
             text = self._undo_content_to_text(typed_prompt_content(view.get("content"), history[index]))
             prompts.append(split_image_notes(text)[0])

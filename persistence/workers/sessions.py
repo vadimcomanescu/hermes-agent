@@ -157,11 +157,11 @@ class WorkerSessionVerbs(Protocol):
         """``session.billing_route``: provider and base URL replaced, ``billing_mode`` kept when ``None``. The stored system prompt is not touched."""
         ...
 
-    def set_latest_user_api_content(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, content: JsonValue, api_content: str) -> int:
+    def set_latest_user_api_content(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, content: JsonValue, api_content: str, api_parts: Optional[str] = None) -> int:
         """``session.api_content``: ``api_content`` (surrogates scrubbed) on the newest active user row when its stored content equals ``content`` encoded; the rows changed, 0 or 1."""
         ...
 
-    def set_message_api_content(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, row_id: MessageId, content: JsonValue, api_content: str) -> int:
+    def set_message_api_content(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, row_id: MessageId, content: JsonValue, api_content: str, api_parts: Optional[str] = None) -> int:
         """``session.message_api_content``: as ``set_latest_user_api_content`` on the active user row ``row_id`` of this session; ``row_id`` a positive int."""
         ...
 

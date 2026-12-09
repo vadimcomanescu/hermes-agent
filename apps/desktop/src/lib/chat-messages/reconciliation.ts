@@ -189,39 +189,51 @@ const attachmentTurnAssistantMatchIndex = (
     return -1
   }
 
-  // How many same-tolerant-caption user rows precede the local one, prompt
-  // included: the ordinal of this paste among its caption twins.
-  const localCaption = attachmentTolerantUserText(chatMessageText(localUser))
+  const exactStoredIndex = localUser.submissionId
+    ? storedMessages.findIndex(
+        stored =>
+          stored.role === 'user' && stored.submissionId === localUser.submissionId && sameAttachmentTurn(stored, localUser)
+      )
+    : -1
 
-  const localCaptionOrdinal = localMessages
-    .slice(0, localMessages.indexOf(localUser))
-    .filter(
-      message => message.role === 'user' && attachmentTolerantUserText(chatMessageText(message)) === localCaption
-    ).length
+  let storedUserIndex = exactStoredIndex
+  if (storedUserIndex === -1) {
+    // How many same-tolerant-caption user rows precede the local one, prompt
+    // included: the ordinal of this paste among its caption twins.
+    const localCaption = attachmentTolerantUserText(chatMessageText(localUser))
 
-  const matchingStoredUserIndices: number[] = []
+    const localCaptionOrdinal = localMessages
+      .slice(0, localMessages.indexOf(localUser))
+      .filter(
+        message => message.role === 'user' && attachmentTolerantUserText(chatMessageText(message)) === localCaption
+      ).length
 
-  storedMessages.forEach((stored, index) => {
-    if (stored.role === 'user' && sameAttachmentTurn(stored, localUser)) {
-      matchingStoredUserIndices.push(index)
+    const matchingStoredUserIndices: number[] = []
+
+    storedMessages.forEach((stored, index) => {
+      if (stored.role === 'user' && sameAttachmentTurn(stored, localUser)) {
+        matchingStoredUserIndices.push(index)
+      }
+    })
+
+    if (matchingStoredUserIndices.length <= localCaptionOrdinal) {
+      return -1
     }
-  })
 
-  if (matchingStoredUserIndices.length <= localCaptionOrdinal) {
-    return -1
+    storedUserIndex = matchingStoredUserIndices[localCaptionOrdinal]
   }
 
-  const storedUserIndex = matchingStoredUserIndices[localCaptionOrdinal]
-
-  const reply = storedMessages
-    .slice(storedUserIndex + 1)
-    .find(message => message.role === 'assistant' && !message.hidden && !message.pending && !message.interim)
-
-  if (!reply) {
-    return -1
+  for (let i = storedUserIndex + 1; i < storedMessages.length; i += 1) {
+    const message = storedMessages[i]
+    if (message.role === 'user' && !message.hidden) {
+      return -1
+    }
+    if (message.role === 'assistant' && !message.hidden && !message.pending && !message.interim) {
+      return i
+    }
   }
 
-  return storedMessages.indexOf(reply)
+  return -1
 }
 
 const partTextCache = new WeakMap<ChatMessagePart, string>()

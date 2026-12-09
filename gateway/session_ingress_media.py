@@ -509,7 +509,7 @@ def sweep_settled_media(store, *, now=None):
                     stale[reference['path']] = reference
             except OSError:
                 continue
-    return release_unheld_media(store, list(stale.values()), retain_history=False) if stale else 0
+    return release_unheld_media(store, list(stale.values()), retain_history=True) if stale else 0
 
 
 def collect_unheld_api_images(store):

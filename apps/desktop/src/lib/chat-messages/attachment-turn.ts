@@ -61,7 +61,21 @@ export const sameAttachmentTurn = (stored: ChatMessage, local: ChatMessage): boo
   const storedText = chatMessageText(stored)
   const localTolerant = attachmentTolerantUserText(chatMessageText(local))
 
-  if (!carriesAttachmentRewrite(storedText)) {
+  if (stored.submissionId && local.submissionId && stored.submissionId !== local.submissionId) {
+    return false
+  }
+  const storedRefs = (stored.attachmentRefs ?? []).filter(ref => ref.trim().length > 0)
+  const localRefs = (local.attachmentRefs ?? []).filter(ref => ref.trim().length > 0)
+  const isCommittedNativeRef = (ref: string): boolean => /[\\/]native-inputs[\\/][0-9a-f]{64}[\\/]/i.test(ref)
+  const isOptimisticRef = (ref: string): boolean =>
+    /^data:image\//i.test(ref) || /[\\/](?:cache[\\/]images|uploads)[\\/]/i.test(ref)
+  const cleanCommittedVsOptimistic =
+    storedRefs.length > 0 &&
+    storedRefs.length === localRefs.length &&
+    storedRefs.every(isCommittedNativeRef) &&
+    localRefs.every(isOptimisticRef)
+
+  if (!carriesAttachmentRewrite(storedText) && !cleanCommittedVsOptimistic) {
     return false
   }
 

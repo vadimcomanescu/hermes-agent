@@ -870,7 +870,20 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     projected_messages = []
     for message in messages:
         message = _with_tool_call_labels(message)
-        if coerce is not None:
+        user_projected = False
+        if message.get("role") == "user":
+            from session_rules.user_view import render_user_turn_for_display, user_turn_view
+
+            target_row = project_compaction_message_for_display(message) if is_compaction_summary_message(message) else message
+            if target_row is not None:
+                view = user_turn_view(target_row)
+                if view is not None and (view.legacy or view.attachments):
+                    rendered = render_user_turn_for_display(view, inline_images=inline_images, home=home)
+                    if rendered or view.attachments:
+                        message = {k: v for k, v in message.items() if k != "display_content"}
+                        message["content"] = rendered
+                        user_projected = True
+        if coerce is not None and not user_projected:
             message = coerce(message)
         # Same read-side typing as session.resume (tui_gateway/session_history.py).
         failed_turn = not message.get("display_kind") and untyped_failed_turn_display_kind(
@@ -884,7 +897,7 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
             continue
         # A compaction re-statement, or a row a continuation marker was merged into, shows what was sent,
         # never the model-only text in front of it; the steer and withheld-prompt overrides below still win.
-        if message.get("role") == "user" and not is_compaction_summary_message(message):
+        if message.get("role") == "user" and not is_compaction_summary_message(message) and not user_projected:
             projected_compaction = project_compaction_message_for_display(message)
             if projected_compaction is not None and projected_compaction["content"] != message.get("content"):
                 message = {**message, "display_content": projected_compaction["content"]}
@@ -895,6 +908,15 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
         # A pre_llm_call veto stores a placeholder; the transcript shows what the user typed.
         if message.get("role") == "user" and (typed := withheld_prompt_text(message)) is not None:
             message = {**message, "display_content": typed}
+        if message.get("role") == "user":
+            from session_rules.user_rows import MODEL_ONLY_SIDECAR_FIELDS
+            if any(k in message for k in MODEL_ONLY_SIDECAR_FIELDS) or (
+                isinstance(message.get("display_metadata"), dict) and "typed_ask" in message["display_metadata"]
+            ):
+                message = {k: v for k, v in message.items() if k not in MODEL_ONLY_SIDECAR_FIELDS}
+                if isinstance(message.get("display_metadata"), dict) and "typed_ask" in message["display_metadata"]:
+                    cleaned_meta = {k: v for k, v in message["display_metadata"].items() if k != "typed_ask"}
+                    message["display_metadata"] = cleaned_meta or None
         if not is_compaction_summary_message(message):
             projected_messages.append(message)
             continue
@@ -907,7 +929,8 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
             # Keep the physical content for inspection/export compatibility;
             # Desktop consumes this display-only projection. A legacy hidden
             # wrapper must not hide a successfully recovered live ask.
-            projected["display_content"] = display_view.get("content")
+            if "display_content" not in projected:
+                projected["display_content"] = display_view.get("content")
             # A refused ask embedded in a carrier keeps its content_refused tag so the reopened
             # transcript still renders the greyed refused block (#149708 review).
             if projected.get("display_kind") != CONTENT_REFUSED_DISPLAY_KIND:
@@ -1086,6 +1109,7 @@ async def get_session_timeline(
 async def get_session_messages_around(
     session_id: str, row_id: int = Query(..., ge=1), profile: Optional[str] = None,
     limit: int = Query(120, ge=1, le=120),
+    inline_images: bool = Query(True),
     tool_preview_chars: _ToolPreviewChars = None,
 ):
     """Bounded display page starting at a timeline prompt; no intervening payloads."""
@@ -1105,7 +1129,8 @@ async def get_session_messages_around(
 
     result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     result["messages"] = await _on_transcript_pool(
-        _project_for_display, result["messages"], home=_history_profile_home(profile))
+        _project_for_display, result["messages"], home=_history_profile_home(profile),
+        inline_images=inline_images)
     return result
 
 

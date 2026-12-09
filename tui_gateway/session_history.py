@@ -320,7 +320,15 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         # turn's commentary too: its tool rows still render, labelled from the calls read above).
         if m.get("display_kind") == "hidden":
             continue
-        content_text = _user_image_display_text(m.get("content")) if role == "user" else None
+        content_text = None
+        if role == "user":
+            from session_rules.user_view import render_user_turn_for_display, user_turn_view
+
+            view = user_turn_view(m)
+            if view is not None and (view.legacy or view.attachments):
+                rendered = render_user_turn_for_display(view, inline_images=image_urls, home=profile_home)
+                if rendered or view.attachments:
+                    content_text = rendered
         if content_text is None:
             content_text = _coerce_message_text(m.get("content"), image_urls=image_urls)
         if _is_display_hidden_marker(role, content_text):
@@ -374,7 +382,13 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         if display_kind:
             msg["display_kind"] = display_kind
         if m.get("display_metadata"):
-            msg["display_metadata"] = bounded_display_metadata(m["display_metadata"])
+            meta = bounded_display_metadata(m["display_metadata"])
+            if role == "user" and isinstance(meta, dict) and "typed_ask" in meta:
+                cleaned_meta = {k: v for k, v in meta.items() if k != "typed_ask"}
+                if cleaned_meta:
+                    msg["display_metadata"] = cleaned_meta
+            elif meta:
+                msg["display_metadata"] = meta
         messages.append(msg)
     return project_history_commentary(messages, home=profile_home)
 

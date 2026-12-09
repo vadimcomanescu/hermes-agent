@@ -169,6 +169,10 @@ def _replays_as(holder: StoreHolder, row, held: dict[str, Any], same_content: bo
         (row["api_content"], content), (serialized["api_content"], held.get("content"))))
     if any(serialized[column] is not None and serialized[column] != row[column] for column in REPLAY_SIDECARS):
         return False
+    row_parts = row["api_parts"] if "api_parts" in row.keys() else None
+    held_parts = serialized.get("api_parts")
+    if held_parts is not None and held_parts != row_parts:
+        return False
     if held_api is not None or row_api is None:
         return held_api == row_api
     return not same_content or held.get("content") == row_api

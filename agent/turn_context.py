@@ -335,7 +335,7 @@ def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> in
             continue
         # Typed synthetic current events keep their persistence anchor when raw
         # content is unchanged; not eligible for the human-only fallback below.
-        if msg.get("content") == user_message:
+        if msg.get("content") == user_message or msg.get("_turn_input") == user_message:
             return i
         live_view = user_originated_turn_view(msg)
         if live_view is None:
@@ -411,8 +411,10 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     from session_rules.turns import user_originated_turn_view
 
     live_view = user_originated_turn_view(row)
-    if row.get("content") != user_message and not (
-        isinstance(live_view, dict) and live_view.get("content") == user_message
+    if (
+        row.get("content") != user_message
+        and row.get("_turn_input") != user_message
+        and not (isinstance(live_view, dict) and live_view.get("content") == user_message)
     ):
         return result  # rewritten (merge-into-tail) row: not a proven boundary
     result["turn_id"] = turn_id
@@ -758,9 +760,13 @@ def _stage_turn_user_message(
     expected_persist_content = (
         persist_user_message if persist_user_message is not None else user_message
     )
+    expected_match = expected_persist_content
+    if isinstance(expected_persist_content, list):
+        from session_rules.user_rows import clean_user_display_content
+        expected_match, _ = clean_user_display_content(expected_persist_content)
     if (
         isinstance(pending_cli_message, dict)
-        and pending_cli_message.get("content") == expected_persist_content
+        and pending_cli_message.get("content") in (expected_persist_content, expected_match)
     ):
         user_msg = pending_cli_message
         # CLI-staged value is the clean text; restore the API-facing variant (e.g. voice
@@ -784,6 +790,10 @@ def _stage_turn_user_message(
     # recovery dedups via ``has_platform_message_id`` against this row.
     if persist_user_platform_id is not None:
         user_msg["platform_message_id"] = persist_user_platform_id
+    if isinstance(user_message, list):
+        from session_rules.user_rows import normalize_user_row_in_place
+        user_msg["_turn_input"] = user_message
+        normalize_user_row_in_place(user_msg, override=persist_user_message, wire_parts=user_message)
     return user_msg, pending_cli_message
 
 
@@ -909,6 +919,8 @@ def _withhold_blocked_prompt(agent: Any, turn_user_msg: dict[str, Any], typed: A
     with _persist_lock(agent):
         turn_user_msg["content"] = withheld
         turn_user_msg.pop("api_content", None)
+        turn_user_msg.pop("api_parts", None)
+        turn_user_msg.pop("_turn_input", None)
         turn_user_msg["display_metadata"] = metadata
         _db = getattr(agent, "_session_db", None)
         _row_id = turn_user_msg.get("_row_id")
@@ -1006,16 +1018,6 @@ def _merge_gateway_notes(
                           consume_skills_index_note(agent)) if part
     )
     if not _turn_notes:
-        return plugin_user_context
-    _gw_turn_content = (
-        messages[current_turn_user_idx].get("content")
-        if 0 <= current_turn_user_idx < len(messages)
-        and isinstance(messages[current_turn_user_idx], dict)
-        else None
-    )
-    if isinstance(_gw_turn_content, list):
-        _stamp_typed_ask_once(agent, messages[current_turn_user_idx])
-        append_notes_to_multimodal_content(_gw_turn_content, _turn_notes)
         return plugin_user_context
     return (
         plugin_user_context + "\n\n" + _turn_notes if plugin_user_context else _turn_notes
@@ -1123,14 +1125,28 @@ def _stamp_api_content_sidecar(
     _turn_user_msg = messages[current_turn_user_idx]
     live_content = _turn_user_msg.get("content")
     from agent.session_persistence import _persist_lock, durable_user_row_content
-    # Match the row the flush wrote (persist override = clean transcript), not the live bytes.
-    durable_content, _api_content = durable_user_row_content(
-        agent, _turn_user_msg, live_content,
-        compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context),
-    )
-    if _api_content is None or _api_content == durable_content:
-        return
-    _turn_user_msg["api_content"] = _api_content
+    from session_rules.user_rows import append_injection_to_twin, has_valid_api_parts
+
+    _api_parts: Optional[str] = None
+    if has_valid_api_parts(_turn_user_msg):
+        injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
+        if injection:
+            _api_content, _api_parts = append_injection_to_twin(_turn_user_msg, injection)
+        else:
+            _api_content = _turn_user_msg.get("api_content")
+            _api_parts = _turn_user_msg.get("api_parts")
+        durable_content = live_content
+        if not isinstance(_api_content, str) or not _api_content:
+            return
+    else:
+        # Match the row the flush wrote (persist override = clean transcript), not the live bytes.
+        durable_content, _api_content = durable_user_row_content(
+            agent, _turn_user_msg, live_content,
+            compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context),
+        )
+        if _api_content is None or _api_content == durable_content:
+            return
+        _turn_user_msg["api_content"] = _api_content
 
     # When another writer materialized this turn's user row BEFORE the sidecar existed — in-place
     # preflight compaction, or a close/early flush that raced the prologue (#102194) — the crash
@@ -1155,11 +1171,15 @@ def _stamp_api_content_sidecar(
         _db = _store.messages if _store is not None else _db
         try:
             if isinstance(_row_id, int):
-                _db.set_message_api_content(agent.session_id, _row_id, durable_content, _api_content)
+                if _api_parts is not None:
+                    _db.set_message_api_content(agent.session_id, _row_id, durable_content, _api_content, api_parts=_api_parts)
+                else:
+                    _db.set_message_api_content(agent.session_id, _row_id, durable_content, _api_content)
             else:
-                # Compacted copies carry no row id; positional is safe only because
-                # archive_and_compact just made this message the newest active user row.
-                _db.set_latest_user_api_content(agent.session_id, durable_content, _api_content)
+                if _api_parts is not None:
+                    _db.set_latest_user_api_content(agent.session_id, durable_content, _api_content, api_parts=_api_parts)
+                else:
+                    _db.set_latest_user_api_content(agent.session_id, durable_content, _api_content)
         except Exception:
             logger.warning("api_content backfill failed for session=%s", agent.session_id or "none", exc_info=True)
 
@@ -1334,7 +1354,12 @@ def build_turn_context(
     agent._is_user_initiated_turn = True
 
     # Preserve the original user message (no nudge injection).
-    original_user_message = persist_user_message if persist_user_message is not None else user_message
+    if isinstance(user_message, list):
+        from session_rules.user_view import user_turn_view
+        _view = user_turn_view(user_msg)
+        original_user_message = _view.text if _view is not None else ""
+    else:
+        original_user_message = persist_user_message if persist_user_message is not None else user_message
     should_review_memory = _tick_memory_nudge(agent)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
 
@@ -1416,20 +1441,21 @@ def build_turn_context(
     if not plugin_block_message:
         _maybe_title_session_at_turn_start(agent, messages, title_user_message)
 
-    # Sidecar skipped for codex_app_server/MoA; list content carries its context as a part in every mode.
     if 0 <= current_turn_user_idx < len(messages) and messages[current_turn_user_idx].get("role") == "user":
+        from session_rules.user_rows import has_valid_api_parts
         if plugin_block_message:
             _withhold_blocked_prompt(agent, messages[current_turn_user_idx], original_user_message)
-        elif isinstance(messages[current_turn_user_idx].get("content"), list):
-            _append_multimodal_context(
-                agent, messages[current_turn_user_idx], ext_prefetch_cache, plugin_user_context,
-                preflight_compressed=compaction.compressed,
-            )
-        elif not moa_active and getattr(agent, "api_mode", None) != "codex_app_server":
+        elif has_valid_api_parts(messages[current_turn_user_idx]) or (
+            not moa_active and getattr(agent, "api_mode", None) != "codex_app_server"
+        ):
             _stamp_api_content_sidecar(
                 agent, messages, current_turn_user_idx, ext_prefetch_cache,
                 plugin_user_context, preflight_compressed=compaction.compressed,
             )
+            if getattr(agent, "api_mode", None) == "codex_app_server" and isinstance(user_message, list):
+                _codex_ctx = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
+                if _codex_ctx:
+                    user_message = [*user_message, {"type": "text", "text": _codex_ctx}]
 
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
 
@@ -1544,6 +1570,8 @@ def build_api_messages(
     canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
 
     api_messages = []
+    from session_rules.user_rows import decode_api_parts
+    twins_by_idx: dict[int, tuple[dict[str, Any], Optional[list[dict[str, Any]]]]] = {}
     for idx, msg in enumerate(canonical_messages):
         # Structural clone, NOT msg.copy(): in-place transforms below must not reach
         # persisted history via nested containers; see _clone_message_for_send.
@@ -1554,6 +1582,15 @@ def build_api_messages(
         # and only chat-completions strips underscore keys. The token estimator drops
         # the same set, so it never prices bytes the provider never receives.
         _api_content = api_msg.pop("api_content", None)
+        _raw_api_parts = api_msg.pop("api_parts", None)
+        _live_turn_input = api_msg.pop("_turn_input", None)
+        if msg.get("role") == "user":
+            _decoded_twin = decode_api_parts(_raw_api_parts, _api_content if isinstance(_api_content, str) else None)
+            if _decoded_twin is not None:
+                twins_by_idx[len(api_messages)] = (
+                    _decoded_twin,
+                    _live_turn_input if (msg is current_turn_message and isinstance(_live_turn_input, list)) else None,
+                )
         for key in PERSISTENCE_ONLY_MESSAGE_FIELDS:
             api_msg.pop(key, None)
         # display_metadata just went; keep its replay price for the request estimate (popped after it).
@@ -1612,7 +1649,7 @@ def build_api_messages(
     # Rows rebuilt from the session DB carry ``[screenshot]`` lines: re-attach the newest retained
     # images on this wire copy (vision.replay_recent_images; native image input only).
     from agent.image_replay import replay_for_agent
-    replay_for_agent(agent, api_messages)
+    replay_for_agent(agent, api_messages, twins=twins_by_idx or None)
 
     # A provider-rejected Anthropic signature is suppressed outside canonical history and
     # survives fresh request construction / process resume via session model_config.

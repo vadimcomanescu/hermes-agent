@@ -660,14 +660,70 @@ def _finalize_search_matches(
                 contexts = {}
             for match in batch:
                 try:
-                    match["context"] = [
-                        {"role": row["role"], "content": _flatten_text(_decode_content(row["content"]))[:200]}
-                        for row in contexts.get(match["id"], [])]
+                    from session_rules.user_view import user_turn_view
+                    ctx_rows = []
+                    for row in contexts.get(match["id"], []):
+                        decoded = _decode_content(row["content"])
+                        if row["role"] == "user":
+                            view = user_turn_view({"role": "user", "content": decoded})
+                            text = (view.text or ("[image]" if view.attachments else "")) if view is not None else _flatten_text(decoded)
+                        else:
+                            text = _flatten_text(decoded)
+                        ctx_rows.append({"role": row["role"], "content": text[:200]})
+                    match["context"] = ctx_rows
                 except Exception:  # health: allow BLE001 -- an undecodable context is empty
                     match["context"] = []
     # No route selects full content; the pop guards any future one that does.
+    from session_rules.user_rows import strip_registered_model_only_fences
+    from session_rules.user_view import user_turn_view
+    user_ids = [m["id"] for m in matches if m.get("role") == "user" and isinstance(m.get("id"), int)]
+    raw_user_contents: dict[int, Any] = {}
+    if user_ids:
+        try:
+            ph = ", ".join("?" for _ in user_ids)
+            with holder._read_ctx() as conn:
+                for row in conn.execute(f"SELECT id, content FROM messages WHERE id IN ({ph})", user_ids).fetchall():
+                    raw_user_contents[row["id"]] = row["content"]
+        except Exception:  # health: allow BLE001
+            raw_user_contents = {}
+    cleaned_matches: list[dict[str, Any]] = []
     for match in matches:
         match.pop("content", None)
+        if match.get("role") == "user" and isinstance(match.get("snippet"), str):
+            mid = match.get("id")
+            if mid not in raw_user_contents:
+                continue
+            decoded = _decode_content(raw_user_contents[mid])
+            view = user_turn_view({"role": "user", "content": decoded})
+            clean_full = (view.text or "") if view is not None else ""
+            raw_snip = match["snippet"]
+            highlighted = [h.strip() for h in re.findall(r">>>(.*?)<<<", raw_snip, re.DOTALL) if h.strip()]
+            matched_span: Optional[tuple[int, int]] = None
+            for term in highlighted:
+                pat = rf"\b{re.escape(term)}\b" if re.match(r"^\w+$", term) else re.escape(term)
+                m_hit = re.search(pat, clean_full, re.IGNORECASE)
+                if m_hit is not None:
+                    matched_span = (m_hit.start(), m_hit.end())
+                    break
+            if highlighted:
+                if matched_span is None:
+                    continue
+                s0, s1 = matched_span
+                lo = max(0, s0 - 80)
+                hi = min(len(clean_full), s1 + 120)
+                excerpt = clean_full[lo:s0] + ">>>" + clean_full[s0:s1] + "<<<" + clean_full[s1:hi]
+                if lo > 0:
+                    excerpt = "..." + excerpt
+                if hi < len(clean_full):
+                    excerpt = excerpt + "..."
+                match["snippet"] = excerpt.strip()
+            else:
+                probe = re.sub(r">>>|<<<|\.\.\.", "", strip_registered_model_only_fences(raw_snip)).strip()
+                if not probe or probe.lower() not in clean_full.lower():
+                    continue
+                match["snippet"] = clean_full[:200].strip()
+        cleaned_matches.append(match)
+    matches = cleaned_matches
     if result_fields is not None:
         matches = [{field: match[field] for field in result_fields if field in match} for match in matches]
     return matches

@@ -393,20 +393,23 @@ def test_compaction_around_a_multimodal_turn_keeps_the_typed_ask(force_user_lead
 
 
 def test_gateway_notes_on_a_multimodal_turn_stamp_the_persisted_ask():
-    """Gateway notes land on the list before any memory context, and a list persist override (TUI
-    image turns) drops API-only parts the stamp must not keep either."""
+    """Gateway notes fold into plugin_user_context without mutating the multimodal list in content,
+    and staging with a list persist override keeps the human ask clean for _previous_user_message_text."""
     from types import SimpleNamespace
     from agent.turn_context import _merge_gateway_notes, _previous_user_message_text
+    from session_rules.user_rows import normalize_user_row_in_place
 
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
     for override, expected in ((None, "what is this"), ([{"type": "text", "text": "what is this"}, image], "what is this")):
         row = {"role": "user", "content": [{"type": "text", "text": "what is this"},
                                            {"type": "text", "text": "[barge-in note]"}, image] if override else
                [{"type": "text", "text": "what is this"}, image]}
+        normalize_user_row_in_place(row, override=override)
         agent = SimpleNamespace(_gateway_turn_context_notes="GATEWAY NOTE", _persist_user_message_override=override)
-        _merge_gateway_notes(agent, [row], 0, "")
+        merged_ctx = _merge_gateway_notes(agent, [row], 0, "")
 
-        assert row["content"][-1] == {"type": "text", "text": "GATEWAY NOTE"}
+        assert "GATEWAY NOTE" in merged_ctx
+        assert "GATEWAY NOTE" not in row["content"]
         assert _previous_user_message_text([row, {"role": "assistant", "content": "x"}]) == expected
 
 

@@ -46,7 +46,12 @@ def _prompt_preview(db, content, display_kind, summary, display_metadata):
     })
     if message is None or user_originated_turn_view(message) is None:
         return ""
-    content = message.get("content")
+    from session_rules.user_view import user_turn_view
+    view = user_turn_view(message)
+    if view is not None and (view.legacy or view.attachments):
+        content = view.text or ("[image]" if view.attachments else "")
+    else:
+        content = message.get("content")
     if display_kind == STEER_DISPLAY_KIND:  # the user's words, not the marker wrapping them
         content = steer_marker_text(flatten_message_text(content))
         if content is None:

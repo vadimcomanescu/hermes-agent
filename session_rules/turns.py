@@ -174,7 +174,8 @@ def carry_summary_into_replay_sidecars(msg: dict[str, Any], *, prefix: str = "",
     its replay sidecars, which the converters send instead of ``content``. Unlike
     ``drop_stale_api_content`` (arbitrary rewrites) every native block, Codex commentary item and
     phase the row already carried replays unchanged; only the added text is new."""
-    msg.pop("api_content", None)
+    from session_rules.user_rows import carry_into_twin
+    carry_into_twin(msg, prefix=prefix, suffix=suffix)
     for key, spec in _ORDERED_REPLAY_SIDECARS.items():
         if isinstance(msg.get(key), list):
             msg[key] = _carry_into_ordered_sidecar(msg[key], prefix, suffix, spec)
@@ -194,6 +195,7 @@ def drop_stale_api_content(msg: dict[str, Any]) -> None:
     their thinking and tool blocks in order and take the new text, since rebuilding them from the
     parallel lists can invalidate interleaved thinking signatures."""
     msg.pop("api_content", None)
+    msg.pop("api_parts", None)
     msg.pop("codex_message_items", None)
     content = msg.get("content")
     representable = isinstance(content, str) or (
@@ -883,6 +885,9 @@ def history_before_user_originated_turn(
     if live_view is None:
         raise ValueError("selected row is not a user-originated turn")
     live_view["content"] = typed_prompt_content(live_view.get("content"), messages[index])  # never the placeholder
+    from session_rules.user_rows import row_has_media_attachments
+    if isinstance(live_view.get("content"), str) and row_has_media_attachments(messages[index]):
+        live_view["content"] = [{"type": "text", "text": live_view["content"]}, {"type": "image_ref"}]
     return [message.copy() for message in messages[:index]] + ([handoff] if handoff is not None else []), live_view
 
 
@@ -1640,6 +1645,8 @@ def _prune_unanswered_tool_calls(messages: list[dict]) -> tuple[list[dict], int]
 
 def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
     """Pass 3: merge consecutive plain-text user messages (no user input lost)."""
+    from session_rules.user_rows import merge_safe
+
     def _plain_text(content: Any) -> bool:
         # never rewrite the persisted row around undecodable content
         return isinstance(content, str) and not content.startswith(_CONTENT_JSON_PREFIX)
@@ -1661,6 +1668,7 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             # row keeps observed=True, so replay would fold the addressed text into the group context.
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))
             and bool(prev.get("observed")) == bool(msg.get("observed"))
+            and merge_safe(prev, msg)
         ):
             prev_content, new_content = prev.get("content", ""), msg.get("content", "")
             merged_content = (

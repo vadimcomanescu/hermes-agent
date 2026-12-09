@@ -1132,6 +1132,8 @@ def _build_replay_entry(
         and _sidecar
         and content == msg.get("content")):
         entry["api_content"] = _sidecar
+        if role == "user" and isinstance(msg.get("api_parts"), str) and msg.get("api_parts"):
+            entry["api_parts"] = msg["api_parts"]
     if role == "assistant":
         for _rkey in _ASSISTANT_REPLAY_FIELDS:
             if _rkey not in msg:
@@ -1286,10 +1288,12 @@ def _build_gateway_agent_history(
             if inject_timestamps and role == "user" and isinstance(content, str) and not is_compaction_scaffolding(msg):
                 rendered = _render_msg_ts(content, replay_timestamp, tz=_msg_tz)
                 # Keep a sidecar sent under this stamp; re-stamp one holding the only copy of a vision note.
+                from session_rules.user_rows import has_valid_api_parts
                 sidecar, stamp = entry.get("api_content"), rendered.removesuffix(content)
-                if rendered != content and sidecar and not (sidecar == rendered or sidecar.startswith(
+                if rendered != content and sidecar and not has_valid_api_parts(entry) and not (sidecar == rendered or sidecar.startswith(
                         rendered + "\n\n") or (stamp != rendered and stamp in sidecar)):
                     entry.pop("api_content", None)
+                    entry.pop("api_parts", None)
                     if "[The user sent an image" in sidecar:  # run_inbound._enrich_message_with_vision
                         entry["api_content"] = _render_msg_ts(_strip_msg_ts(sidecar, tz=_msg_tz)[0], replay_timestamp, tz=_msg_tz)
                 entry["content"] = rendered
@@ -1297,6 +1301,7 @@ def _build_gateway_agent_history(
                 mirror_src = msg.get("mirror_source", "another session")
                 entry["content"] = f"[Delivered from {mirror_src}] {entry['content']}"
                 entry.pop("api_content", None)  # prefix rewrite: the sidecar no longer matches
+                entry.pop("api_parts", None)
             agent_history.append(entry)
 
     # Keep gateway resume byte-identical to the TUI resume and send paths. The

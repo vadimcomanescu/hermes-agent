@@ -59,7 +59,10 @@ def _rewind_to(turns_back, *, retry=False):
             # Main's retry_last order: a turn that cannot be resent losslessly as text (an image
             # turn) is refused on the CAS snapshot, before session.mutate archives it.
             from session_rules.turns import retryable_user_text, user_originated_turn_view
+            from session_rules.user_rows import row_has_media_attachments
             try:
+                if row_has_media_attachments(target):
+                    raise ValueError("retry does not support non-text content")
                 retryable_user_text((user_originated_turn_view(target) or {}).get("content"))
             except ValueError as exc:
                 raise GatewayClientError(f"/retry: {exc}") from exc

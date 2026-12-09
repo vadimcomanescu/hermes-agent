@@ -896,7 +896,10 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
     for msg in reversed(turns):
         if msg.get("role") != "user" or is_compression_continuation_marker(msg):
             continue
-        content = _typed_user_text(_content_text_for_contains(msg.get("content")))
+        from session_rules.user_view import user_turn_view
+        view = user_turn_view(msg, include_withheld=False)
+        raw_user_text = (view.text or ("[image]" if view.attachments else "")) if view is not None else _content_text_for_contains(msg.get("content"))
+        content = _typed_user_text(raw_user_text)
         if _synthetic_user_row(content):
             continue
         remaining = _LEAN_USER_MESSAGES_BUDGET_CHARS - used
@@ -1231,6 +1234,12 @@ def _estimate_msg_budget_tokens(msg: dict, charge_stale_thinking: bool = True) -
     content = sidecar if isinstance(sidecar, str) and sidecar and msg.get("role") in ("user", "assistant") else msg.get("content") or ""
     text_tokens = estimate_tokens_rough(content) if isinstance(content, str) else _content_length_for_budget(content) // _CHARS_PER_TOKEN
     tokens = text_tokens + 10  # +10 for role/key overhead
+    if msg.get("role") == "user" and msg.get("api_parts"):
+        from session_rules.user_rows import twin_image_count
+        twin_images = twin_image_count(msg)
+        if twin_images > 0:
+            from agent.image_token_cost import current_image_token_cost
+            tokens += twin_images * current_image_token_cost()
     tokens += sum(estimate_tokens_rough(str(tc)) for tc in msg.get("tool_calls") or [] if isinstance(tc, dict))
     for key in _ALWAYS_REPLAYED_BUDGET_KEYS:  # ciphertext priced by provider count, never bytes (#125920)
         tokens += _serialized_length_for_budget(strip_opaque_replay_items(msg.get(key))) // _CHARS_PER_TOKEN
@@ -3241,6 +3250,11 @@ class ContextCompressor(
         for msg in turns:
             role = msg.get("role", "unknown")
             content = msg.get("content")
+            if role == "user":
+                from session_rules.user_view import user_turn_view
+                view = user_turn_view(msg, include_withheld=False)
+                if view is not None:
+                    content = view.text or ("[image]" if view.attachments else "")
             if isinstance(content, list):
                 content = "\n".join(_summary_part_text(part) for part in content if isinstance(part, (dict, str)))
             content = _redact_compaction_text(content or "")
@@ -3289,6 +3303,11 @@ class ContextCompressor(
         for msg in turns_to_summarize:
             role = msg.get("role", "unknown")
             content = msg.get("content")
+            if role == "user":
+                from session_rules.user_view import user_turn_view
+                view = user_turn_view(msg, include_withheld=False)
+                if view is not None:
+                    content = view.text or ("[image]" if view.attachments else "")
             text = _compact_fallback_turn(_typed_user_text(content) if role == "user" and isinstance(content, str) else content)
             _collect_path_mentions(text, relevant_files)
             synthetic_user = role == "user" and self._is_synthetic_compression_user_turn(msg)
@@ -3334,7 +3353,8 @@ class ContextCompressor(
         active_task = f"User asked: {user_asks[-1]!r}" if user_asks else _NO_USER_TASK_SENTINEL
         previous_summary_note = ""
         if self._previous_summary:
-            previous_summary = redact_sensitive_text(self._previous_summary.strip())
+            from session_rules.user_view import strip_legacy_summary_fences
+            previous_summary = strip_legacy_summary_fences(redact_sensitive_text(self._previous_summary.strip()))
             previous_summary = elide(previous_summary, _FALLBACK_PREVIOUS_SUMMARY_MAX_CHARS)
             previous_summary_note = (
                 "\n\n## Previous Summary Snapshot\n"
@@ -3558,7 +3578,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         if focus_topic:
             focus_topic = _redact_compaction_text(focus_topic)
         if self._previous_summary:
-            self._previous_summary = _redact_compaction_text(self._previous_summary)
+            from session_rules.user_view import strip_legacy_summary_fences
+            self._previous_summary = strip_legacy_summary_fences(_redact_compaction_text(self._previous_summary))
         summary_budget = self._compute_summary_budget(turns_to_summarize)
         # Ghost-skill defense: LLMs paraphrase [SKILL_PRUNED] markers away; collect the names
         # deterministically BEFORE the call (from the turn LIST, not the bounded text), re-inject after.
@@ -4654,7 +4675,9 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         summary_idx, summary_body = summary_hits[-1]
         if not self._previous_summary:
-            self._previous_summary = "\n\n".join(body for _, body in summary_hits if body) or self._previous_summary
+            from session_rules.user_view import strip_legacy_summary_fences
+            joined = "\n\n".join(body for _, body in summary_hits if body)
+            self._previous_summary = strip_legacy_summary_fences(joined) or self._previous_summary
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
         if real_user_present:

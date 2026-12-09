@@ -31,7 +31,7 @@ CONTEXT_ROUTE_MODEL_CONFIG_KEY = "_context_route"
 # Identity of a priced message = the provider-visible fields that round-trip the session DB
 # byte-for-byte. Display/persistence metadata (timestamps, row ids, display kinds) is rewritten
 # on reload and would only ever fail the match closed.
-_FINGERPRINT_KEYS = ("role", "content", "api_content", "tool_call_id", "tool_calls")
+_FINGERPRINT_KEYS = ("role", "content", "api_content", "api_parts", "tool_call_id", "tool_calls")
 
 
 def message_fingerprint(msg: Any) -> Optional[str]:

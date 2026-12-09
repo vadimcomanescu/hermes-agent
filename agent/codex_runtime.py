@@ -759,6 +759,10 @@ def _finish_codex_turn(agent, turn, messages: list[dict[str, Any]], *, original_
                             and "skill_manage" in agent.valid_tool_names)
     if should_review_skills:
         agent._iters_since_skill = 0
+    from session_rules.user_rows import TURN_INPUT_FIELD, sanitize_user_row_for_memory
+    for _m in messages or ():
+        if isinstance(_m, dict):
+            _m.pop(TURN_INPUT_FIELD, None)
     # External memory sync skipped on interrupt/error (no partial transcripts).
     if not turn.interrupted and turn.error is None:
         _call_guarded(getattr(agent, "_sync_external_memory_for_turn", None), "external memory sync raised", kwargs=dict(
@@ -767,7 +771,9 @@ def _finish_codex_turn(agent, turn, messages: list[dict[str, Any]], *, original_
     # Background review fork: only when a trigger tripped AND a real final response exists.
     if turn.final_text and not turn.interrupted and (should_review_memory or should_review_skills):
         _call_guarded(getattr(agent, "_spawn_background_review", None), "background review spawn raised", kwargs=dict(
-            messages_snapshot=list(messages), review_memory=should_review_memory, review_skills=should_review_skills,
+            messages_snapshot=[sanitize_user_row_for_memory(m) for m in (messages or [])],
+            review_memory=should_review_memory,
+            review_skills=should_review_skills,
         ))
     return usage_result
 

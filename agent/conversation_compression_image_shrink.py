@@ -196,3 +196,143 @@ def try_shrink_image_parts_in_messages(api_messages: list, *, max_dimension: int
         )
         return False
     return changed_count > 0
+
+
+from typing import NamedTuple
+
+
+class WireRendition(NamedTuple):
+    path: str
+    sha256: str
+    mime: str
+
+
+def persist_wire_rendition(data_url: str, *, home: Optional[Path] = None) -> Optional[WireRendition]:
+    if not isinstance(data_url, str) or not data_url.startswith("data:"):
+        return None
+    header, _, b64 = data_url.partition(",")
+    if not b64:
+        return None
+    mime = _data_url_mime(header)
+    suffix = _IMAGE_SUFFIX_BY_MIME.get(mime, ".png")
+    try:
+        import base64 as _b64
+        import hashlib as _hashlib
+        raw = _b64.b64decode(b64, validate=True)
+        digest = _hashlib.sha256(raw).hexdigest()
+        if home is None:
+            from gateway.session_ingress_media import native_inputs_root
+            root = native_inputs_root()
+        else:
+            root = Path(home) / "cache" / "documents" / "native-inputs"
+        target = root / digest / f"wire{suffix}"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not (target.is_file() and _hashlib.sha256(target.read_bytes()).hexdigest() == digest):
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            tmp.write_bytes(raw)
+            tmp.replace(target)
+        return WireRendition(path=str(target), sha256=digest, mime=mime)
+    except Exception as exc:
+        logger.debug("persist_wire_rendition failed: %s", exc)
+        return None
+
+
+def _part_image_data_url(part: Any) -> Optional[str]:
+    if not isinstance(part, dict):
+        return None
+    ptype = part.get("type")
+    url = None
+    if ptype == "image":
+        url = _source_to_data_url(part.get("source"))
+    elif ptype in {"image_url", "input_image"}:
+        iv = part.get("image_url")
+        url = iv.get("url") if isinstance(iv, dict) else (iv if isinstance(iv, str) else None)
+    return url if isinstance(url, str) and url.startswith("data:") else None
+
+
+def snapshot_user_wire_data_urls(api_messages: Any) -> dict[tuple[int, int], str]:
+    if not isinstance(api_messages, list):
+        return {}
+    snap: dict[tuple[int, int], str] = {}
+    user_ord = 0
+    for msg in api_messages:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part_idx, part in enumerate(content):
+                url = _part_image_data_url(part)
+                if url is not None:
+                    snap[(user_ord, part_idx)] = url
+        user_ord += 1
+    return snap
+
+
+def persist_shrunk_wire_renditions(
+    agent: Any,
+    messages: Any,
+    api_messages: Any,
+    *,
+    before_urls: Optional[dict[tuple[int, int], str]] = None,
+) -> int:
+    if not isinstance(messages, list) or not isinstance(api_messages, list):
+        return 0
+    from session_rules.turns import _IMAGE_PART_TYPES
+    from session_rules.user_rows import decode_api_parts, update_twin_wire_ref
+
+    live_users = [m for m in messages if isinstance(m, dict) and m.get("role") == "user"]
+    api_users = [m for m in api_messages if isinstance(m, dict) and m.get("role") == "user"]
+    if len(live_users) != len(api_users):
+        return 0
+    updated = 0
+    for user_ord, (live_msg, api_msg) in enumerate(zip(live_users, api_users)):
+        twin = decode_api_parts(live_msg.get("api_parts"), live_msg.get("api_content"))
+        if twin is None:
+            continue
+        content = api_msg.get("content")
+        twin_parts = twin.get("parts") or ()
+        if not isinstance(content, list):
+            continue
+        part_to_slot: dict[int, int] = {}
+        slot = 0
+        for p_idx, t_part in enumerate(twin_parts):
+            if isinstance(t_part, dict) and t_part.get("type") in (_IMAGE_PART_TYPES | {"image_ref"}):
+                part_to_slot[p_idx] = slot
+                slot += 1
+        msg_changed = False
+        for part_idx, part in enumerate(content):
+            url = _part_image_data_url(part)
+            if url is None:
+                continue
+            if before_urls is not None and before_urls.get((user_ord, part_idx)) == url:
+                continue
+            slot_idx = part_to_slot.get(part_idx)
+            if slot_idx is None:
+                continue
+            persisted = persist_wire_rendition(url)
+            if persisted is not None:
+                wire_path, wire_sha, wire_mime = persisted
+                if update_twin_wire_ref(live_msg, slot_idx, wire_path=wire_path, wire_sha256=wire_sha, mime=wire_mime):
+                    msg_changed = True
+                    updated += 1
+        if msg_changed:
+            row_id = live_msg.get("_row_id")
+            db = getattr(agent, "_session_db", None)
+            if db is not None and isinstance(row_id, int):
+                try:
+                    from agent.agent_init_session import agent_interface
+                    from agent.session_persistence import _persist_lock
+
+                    with _persist_lock(agent):
+                        store = agent_interface(agent)
+                        target_db = store.messages if store is not None else db
+                        target_db.set_message_api_content(
+                            agent.session_id,
+                            row_id,
+                            live_msg.get("content"),
+                            live_msg.get("api_content"),
+                            api_parts=live_msg.get("api_parts"),
+                        )
+                except Exception:
+                    logger.debug("persist_shrunk_wire_renditions backfill failed", exc_info=True)
+    return updated
