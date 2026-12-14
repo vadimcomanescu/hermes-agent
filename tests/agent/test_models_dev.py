@@ -1608,3 +1608,82 @@ class TestClaudeVisionFillGap:
         with patch("agent.models_dev.fetch_models_dev", return_value=registry):
             caps = get_model_capabilities("openai", "gpt-4o", config=cfg)
         assert caps is not None and caps.context_window == 128000 and caps.supports_vision is True
+
+
+class TestSupportsAudioOverrides:
+    """Tests for ``supports_audio`` in ``model_overrides`` and ``ProviderProfile.model_capabilities``."""
+
+    def test_model_override_adds_and_removes_audio_input_modality(self):
+        registry = {
+            "openai": {
+                "id": "openai",
+                "models": {
+                    "audio-model": {
+                        "id": "audio-model",
+                        "modalities": {"input": ["text", "image", "audio"]},
+                        "limit": {"context": 200000},
+                    },
+                    "vision-only-model": {
+                        "id": "vision-only-model",
+                        "modalities": {"input": ["text", "image"]},
+                        "limit": {"context": 200000},
+                    },
+                },
+            },
+        }
+        cfg = {
+            "model_overrides": {
+                "openai": {
+                    "audio-model": {"supports_audio": False},
+                    "vision-only-model": {"supports_audio": True},
+                },
+                "custom-gateway": {
+                    "omni-model": {"supports_vision": True, "supports_audio": True},
+                    "silent-model": {"supports_vision": True, "supports_audio": False},
+                },
+            },
+        }
+        with patch("agent.models_dev.fetch_models_dev", return_value=registry):
+            disabled = get_model_info("openai", "audio-model", config=cfg)
+            enabled = get_model_info("openai", "vision-only-model", config=cfg)
+            custom_on = get_model_info("custom-gateway", "omni-model", config=cfg)
+            custom_off = get_model_info("custom-gateway", "silent-model", config=cfg)
+
+        assert disabled is not None
+        assert disabled.supports_audio_input() is False
+        assert disabled.supports_vision() is True
+
+        assert enabled is not None
+        assert enabled.supports_audio_input() is True
+        assert enabled.supports_vision() is True
+
+        assert custom_on is not None
+        assert custom_on.supports_audio_input() is True
+        assert custom_on.supports_vision() is True
+
+        assert custom_off is not None
+        assert custom_off.supports_audio_input() is False
+        assert custom_off.supports_vision() is True
+
+    def test_provider_profile_model_capabilities_exposes_audio_input(self):
+        from types import SimpleNamespace
+        from agent.media_input import lookup_supports_audio
+
+        fake_profile = SimpleNamespace(
+            model_capabilities={
+                "acme/omni-audio": {"supports_vision": True, "supports_audio": True},
+                "acme/text-only": {"supports_vision": False, "supports_audio": False},
+            },
+        )
+        with patch("agent.models_dev.fetch_models_dev", return_value={}), \
+             patch("providers.get_provider_profile", return_value=fake_profile):
+            omni = get_model_info("acme-provider", "acme/omni-audio")
+            text_only = get_model_info("acme-provider", "acme/text-only")
+            routed_on = lookup_supports_audio("acme-provider", "acme/omni-audio", cfg={})
+            routed_off = lookup_supports_audio("acme-provider", "acme/text-only", cfg={})
+
+        assert omni is not None and omni.supports_audio_input() is True and omni.supports_vision() is True
+        assert text_only is not None and text_only.supports_audio_input() is False
+        assert routed_on is True
+        assert routed_off is False
+

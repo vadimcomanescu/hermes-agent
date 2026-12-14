@@ -122,7 +122,7 @@ Full definition in `providers/base.py`. The most useful ones:
 ## Declaring model capabilities
 
 Hermes resolves per-model capabilities (`supports_reasoning`, `supports_vision`,
-`supports_tools`, `context_window`) from the models.dev catalog, which does not
+`supports_audio`, `supports_tools`, `context_window`) from the models.dev catalog, which does not
 know an out-of-tree provider's models. Declare them once on the profile:
 
 ```python
@@ -136,6 +136,7 @@ register_provider(ProviderProfile(
         "acme-large-high": {
             "supports_reasoning": False,   # reasoning tier is fixed by the model id
             "supports_vision": True,
+            "supports_audio": True,
             "supports_tools": True,
             "context_window": 64000,
             "model_family": "acme",
@@ -145,15 +146,16 @@ register_provider(ProviderProfile(
 ```
 
 Keys are exact model IDs. Values use the `model_overrides` schema from
-`config.yaml` — the three capability booleans, a positive `context_window`, an
+`config.yaml` — the four capability booleans, a positive `context_window`, an
 optional `model_family` — and omitted fields stay unknown (not `False`), so a
 partial entry patches catalog metadata without erasing it.
 
 One declaration feeds every consumer that reads the catalog through
 `agent.models_dev`: the `/model` picker's `reasoning` badge, image routing
 (`decide_image_input_mode` goes `native` for a `supports_vision: True` model
-even when the profile-wide `supports_vision` is unset), context-window lookup,
-and the dashboard's `/api/model/info`. Precedence: explicit user
+even when the profile-wide `supports_vision` is unset), audio routing
+(`lookup_supports_audio` reads `get_model_info(...).supports_audio_input()`),
+context-window lookup, and the dashboard's `/api/model/info`. Precedence: explicit user
 `model_overrides.<provider>.<model>` → plugin declaration → catalog → fill-gap
 `_default`. Models the plugin does not declare keep the catalog/heuristic path.
 

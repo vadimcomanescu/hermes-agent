@@ -680,7 +680,7 @@ def lookup_models_dev_context(provider: str, model: str, *, allow_network: bool 
 
 
 # Per-model overrides (config.yaml → model_overrides). Canonical schema (the ONLY key space consumers
-# accept): context_window, supports_tools, supports_vision, supports_reasoning,
+# accept): context_window, supports_tools, supports_vision, supports_audio, supports_reasoning,
 # model_family. ``<provider>.<model_id>`` is an explicit partial patch that always wins over the
 # catalog. ``<provider>._default`` / top-level ``_default`` are FILL-GAP defaults: they apply ONLY to
 # models the catalog does not know and never displace catalog data. Provider keys accept the Hermes
@@ -908,14 +908,16 @@ def _merge_catalog_entry_with_override(raw: dict[str, Any], override: dict[str, 
     limit_patch = shaped.pop("limit", None)
     if limit_patch:
         merged["limit"] = {**_dict_or_empty(raw.get("limit")), **limit_patch}
-    if vision_override is not None:
+    audio_override = bool(override["supports_audio"]) if "supports_audio" in override else None
+    if vision_override is not None or audio_override is not None:
         base_mods = dict(_dict_or_empty(raw.get("modalities")))
         input_mods = base_mods.get("input")
         input_mods = list(input_mods) if isinstance(input_mods, list) else []
-        if vision_override and "image" not in input_mods:
-            input_mods.append("image")
-        elif not vision_override and "image" in input_mods:
-            input_mods.remove("image")
+        for flag, modality in ((vision_override, "image"), (audio_override, "audio")):
+            if flag is True and modality not in input_mods:
+                input_mods.append(modality)
+            elif flag is False and modality in input_mods:
+                input_mods.remove(modality)
         base_mods["input"] = input_mods
         merged["modalities"] = base_mods
     merged.update(shaped)
