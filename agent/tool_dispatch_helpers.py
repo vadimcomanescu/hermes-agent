@@ -28,6 +28,7 @@ from agent.message_metadata import stamp_message_timestamp
 from agent.redact_secret_sources import redact_secret_source_values
 from tools.builtin.files.v4a import PatchShape, patch_shape
 from tools.context import acting_for_tid
+from tools.registry import registry
 from tools.results import (
     FILE_MUTATING_TOOL_NAMES as _FILE_MUTATING_TOOLS,
     tool_may_have_side_effect,
@@ -546,8 +547,9 @@ def make_tool_result_message(
     untrusted_source: str | None = None,
 ) -> dict:
     """Build a tool-result message: OpenAI ``name`` (wire format) plus internal ``tool_name``
-    (session DB). High-risk tool content (web_extract, web_search, browser_*, mcp_*) is wrapped
-    in untrusted-data delimiters — the defense against indirect prompt injection.
+    (session DB). High-risk tool content (web_extract, web_search, browser_*, mcp_*, and any
+    tool registered with ``untrusted_output=True``) is wrapped in untrusted-data delimiters —
+    the defense against indirect prompt injection.
     ``untrusted_source`` is the connector tool whose result the tool gateway tagged untrusted
     (``name`` itself, or an entry of a ``tool_call`` batch); the block names it as the source.
     """
@@ -588,12 +590,17 @@ _DELIMITER_TOKEN_RE = re.compile(r"untrusted_tool_result", re.IGNORECASE)
 
 
 def _is_untrusted_tool(name: Optional[str]) -> bool:
-    return bool(name) and (name in _UNTRUSTED_TOOL_NAMES or name.startswith(_UNTRUSTED_TOOL_PREFIXES))
+    return bool(name) and (
+        name in _UNTRUSTED_TOOL_NAMES
+        or name.startswith(_UNTRUSTED_TOOL_PREFIXES)
+        or registry.is_untrusted_tool(name)
+    )
 
 
 def untrusted_bridge_entry(name: str, args: Any) -> Optional[str]:
-    """First web/browser/mcp entry of a ``tool_call`` bridge batch (a parked MCP tool keeps the wrapper name), whose
-    output the one batch result carries. Name-based only: connector entries are untrusted when the gateway tags them."""
+    """First untrusted entry of a ``tool_call`` bridge batch (web/browser/mcp, or a plugin tool
+    registered with ``untrusted_output=True``), whose output the one batch result carries.
+    Connector entries are untrusted when the gateway tags them."""
     from tools.deferral import TOOL_CALL_NAME, normalize_tool_call_entries
 
     if name != TOOL_CALL_NAME or not isinstance(args, dict):

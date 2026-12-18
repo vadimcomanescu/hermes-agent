@@ -181,6 +181,9 @@ class ToolEntry:
     # restore path brings it back with the handler it was registered with.
     default_platforms: frozenset = frozenset()
     search_hint: str = ""
+    # Opt-in flag for plugin/external-data tools whose results carry attacker-controllable content
+    # and should be wrapped in ``<untrusted_tool_result>`` delimiters at result-message construction.
+    untrusted_output: bool = False
 
 
 class _PluginOverridePolicy:
@@ -603,6 +606,11 @@ class ToolRegistry:
         with self._lock:
             return self._lookup(name, scope or self.current_scope_key(), explicit_scope=scope is not None)
 
+    def is_untrusted_tool(self, name: str, *, scope: Optional[str] = None) -> bool:
+        """Whether the active registration for ``name`` declared ``untrusted_output=True``."""
+        entry = self.get_entry(name, scope=scope)
+        return bool(entry is not None and entry.untrusted_output)
+
     def _lookup(self, name: str, scope_key: Optional[str], *, explicit_scope: bool = True) -> Optional[ToolEntry]:
         """``_merged_tools(scope).get(name)`` without building the merged dict. An implicit scope
         (the caller passed none) also sees the current session's tool overlay, as the merge does."""
@@ -784,7 +792,7 @@ class ToolRegistry:
         scope: Optional[str] = None, execution_timeout: float | None = None,
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
         deadline_floor: Callable | None = None, default_platforms: Iterable[str] = (),
-        search_hint: str = ""):
+        search_hint: str = "", untrusted_output: bool = False):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -852,7 +860,8 @@ class ToolRegistry:
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
                 search_hint=search_hint, deadline_floor=deadline_floor,
-                default_platforms=frozenset(map(str, default_platforms)))
+                default_platforms=frozenset(map(str, default_platforms)),
+                untrusted_output=bool(untrusted_output))
             self._generation += 1
 
     def deregister(self, name: str, *, scope: Optional[str] = None) -> None:
